@@ -1,12 +1,14 @@
-from flask import Flask, render_template, g, session
+from flask import Flask, render_template, g, session, request
 from hashlib import md5
 from util.db import db_pool
 from util.env import env
 from util.refresh_config import refresh_config
+from util.checks import monitor_page
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = env("SECRET_KEY")
 app.config["SESSION_COOKIE_NAME"] = 'session_blueberry'
+app.context_processor(monitor_page)
 
 
 with app.app_context():
@@ -64,6 +66,8 @@ def show_404(_):
 
 @app.errorhandler(403)
 def show_403(_):
+    if request.endpoint in {"api.check_player", "admin.set_checks", "admin.show_checks"}:
+        return "", 403
     return render_template("pages/errors/403.html")
 
 

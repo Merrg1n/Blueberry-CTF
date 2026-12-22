@@ -2,6 +2,7 @@ from flask import Blueprint, render_template, request, flash, redirect, url_for,
 from util.db import db_pool
 from passlib.hash import bcrypt_sha256
 from util.wrapper import login_required
+from util.checks import record
 import json
 
 bp = Blueprint('user', __name__, url_prefix='/user')
@@ -28,12 +29,14 @@ def show_login():
             flash('Password error.', 'warning')
             return render_template('user/login.html')
 
-        session['user_id'] = user_info['id']
+    session.pop('check_id', None)
+    session['user_id'] = user_info['id']
+    record('login', user=user_info)
 
-        if 'next' in request.args:
-            return redirect(request.args['next'])
+    if 'next' in request.args:
+        return redirect(request.args['next'])
 
-        return redirect(url_for('show_index'))
+    return redirect(url_for('show_index'))
 
 @bp.route('/logout')
 def logout():

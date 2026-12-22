@@ -1,0 +1,86 @@
+{% extends 'admin/adminbase.html' %}
+{% set menu_active = "checks" %}
+{% block body %}
+<div class="ui clearing basic fitted segment">
+    <a class="ui right floated small basic button" href="{{url_for('admin.show_site_config')}}"><i class="settings icon"></i>Site</a>
+    <h3 class="ui header"><i class="history icon"></i>Contest checks</h3>
+</div>
+{% if missing %}
+<p>Activity storage is not installed.</p>
+{% elif not config.START_TIME %}
+<p>No contest start configured.</p>
+{% elif player %}
+<div class="ui breadcrumb">
+    <a class="section" href="{{url_for('admin.show_checks')}}">All players</a>
+    <i class="right chevron icon divider"></i>
+    <a class="section" href="{{url_for('admin.show_user_detail', uid=player.id)}}">#{{player.id}} {{player.username}}</a>
+</div>
+{% if visits %}
+<details class="ui basic segment">
+    <summary>Problem views ({{ visits|length }})</summary>
+    <table class="ui very basic compact table">
+        <thead><tr><th>Problem</th><th>First view</th><th>Views</th></tr></thead>
+        <tbody>{% for v in visits %}
+        <tr><td>#{{v.problem_id}}</td><td>{{v.first_visit.strftime('%m-%d %H:%M:%S')}}</td><td>{{v.visits}}</td></tr>
+        {% endfor %}</tbody>
+    </table>
+</details>
+{% endif %}
+<table class="ui compact small table" style="overflow-wrap:anywhere">
+    <thead><tr><th>Time</th><th>Event</th><th>IP / Session</th><th>Fingerprint</th><th>Details</th></tr></thead>
+    <tbody>
+    {% for e in events %}
+    <tr>
+        <td>{{e.created.strftime('%m-%d %H:%M:%S')}}</td>
+        <td>{{e.kind|capitalize}}</td>
+        <td>{{e.ip or '-'}}<br><code>{{e.session_id[:10]}}</code></td>
+        <td><code>{{e.fingerprint[:18] if e.fingerprint else '-'}}</code></td>
+        <td>
+            {% if e.problem_id %}#{{e.problem_id}} {{e.title or ''}}{% endif %}
+            {% if e.kind == 'login' %}{{e.agent or ''}}
+            {% elif e.kind == 'submit' %}
+                <br>Submission #{{e.submit_id}} / Task #{{e.task_id}}
+                {% if e.is_accepted is none %}Pending{% elif e.is_accepted %}Accepted{% else %}Rejected{% endif %}
+            {% elif e.kind == 'download' %}<br>#{{e.file_id}} {{e.filename}}
+            {% elif e.kind == 'poll' %}
+                {% if not e.received %}No report
+                {% else %}
+                    {{e.received.strftime('%H:%M:%S')}} {{ 'Heartbeat' if e.heartbeat }}
+                    {% if e.fp_requested and not e.fingerprint %}<br>Fingerprint unavailable{% endif %}
+                    {% if e.probes %}
+                    {% for site in ['Baidu', 'QQ', 'JD'] %}<br>{{site}} &middot; {{e.probes[loop.index0]}}{% endfor %}
+                    {% endif %}
+                {% endif %}
+            {% endif %}
+        </td>
+    </tr>
+    {% else %}<tr><td colspan="5">No activity recorded.</td></tr>{% endfor %}
+    </tbody>
+</table>
+{% if page > 1 %}<a class="ui small button" href="{{url_for('admin.show_checks',uid=player.id,page=page-1)}}"><i class="angle left icon"></i>Newer</a>{% endif %}
+{% if more %}<a class="ui small button" href="{{url_for('admin.show_checks',uid=player.id,page=page+1)}}">Older<i class="angle right icon"></i></a>{% endif %}
+{% else %}
+<p>{{config.START_TIME}} to {{config.END_TIME or 'unset'}}</p>
+<div class="ui tiny basic buttons" style="display:flex;flex-wrap:wrap">
+    <a class="ui {{'active' if not category}} button" href="{{url_for('admin.show_checks')}}">All</a>
+    {% for key, label in alerts.items() %}
+    <a class="ui {{'active' if category == key}} button" href="{{url_for('admin.show_checks', filter=key)}}">{{label}}</a>
+    {% endfor %}
+</div>
+<table class="ui compact selectable table" style="overflow-wrap:anywhere">
+    <thead><tr><th>Player</th><th>Review</th><th>Last heartbeat</th><th>Submissions</th><th>Activity</th></tr></thead>
+    <tbody>{% for row in rows %}
+    <tr>
+        <td><a href="{{url_for('admin.show_user_detail', uid=row.user_id)}}">#{{row.user_id}} {{row.username}}</a></td>
+        <td>
+            {% for key in row.alerts %}<div class="ui tiny basic label">{{alerts[key]}}</div>{% else %}-{% endfor %}
+            {% if row.related %}<br>Account groups {{row.related|join(' ')}}{% endif %}
+        </td>
+        <td>{{row.last_seen.strftime('%m-%d %H:%M:%S') if row.last_seen else '-'}}</td>
+        <td>{{row.submissions}}</td>
+        <td><a href="{{url_for('admin.show_checks', uid=row.user_id)}}"><i class="history icon"></i>Timeline</a></td>
+    </tr>
+    {% else %}<tr><td colspan="5">No matching activity.</td></tr>{% endfor %}</tbody>
+</table>
+{% endif %}
+{% endblock %}

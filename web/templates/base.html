@@ -36,6 +36,25 @@
 <body>
     <div class="outer">
         {% include "components/navbar.html" %}
+        {% if check_options %}
+        <div class="ui container">
+            <details class="ui small message">
+                <summary>Contest activity checks</summary>
+                <p>{{ check_options|join(' · ') }}</p>
+                <p>For review by contest staff. Activity logs may include your IP address.
+                    {% if 'network' in config.get('CHECKS', '') %}
+                    External checks expose your network address to those sites.
+                    {% endif %}
+                </p>
+            </details>
+        </div>
+        {% if check_session %}
+        <script defer src="{{ url_for('static', filename='js/checks.js') }}"
+                data-delay="{{ check_delay }}" data-session="{{ check_session }}"
+                data-fp="{{ url_for('static', filename='js/fp.min.js') }}"
+                data-api="{{ url_for('api.check_player', action='next') }}"></script>
+        {% endif %}
+        {% endif %}
 
         {% block basic %}
         Basic Block

@@ -1,6 +1,9 @@
 from flask import Blueprint, abort, g, url_for, redirect, flash, current_app
 from util.db import db_pool
 from util.wrapper import login_required
+from flask import request, session
+from util import checks
+import re
 
 bp = Blueprint('api', __name__, url_prefix='/api')
 
@@ -8,6 +11,34 @@ bp = Blueprint('api', __name__, url_prefix='/api')
 @login_required
 def login_req():
     pass
+
+
+@bp.post('/check/<action>')
+def check_player(action):
+    if g.is_admin or request.headers.get('X-Check') != session.get('check_id') or not session.get('check_id'):
+        abort(403)
+    if not request.is_json or not 0 < (request.content_length or 0) <= 1024:
+        abort(400)
+    flags = checks.active() & checks.POLL
+    if not flags:
+        return '', 204
+    if action == 'next':
+        return checks.issue(flags) or {}
+    if action != 'report':
+        abort(404)
+    data = request.get_json()
+    if not isinstance(data, dict) or type(data.get('round')) is not int or not 0 < data['round'] < 2**63:
+        abort(400)
+    fp = data.get('fingerprint') if 'fingerprint' in flags else None
+    if fp is not None and (not isinstance(fp, str) or not re.fullmatch('[a-f0-9]{32}', fp)):
+        abort(400)
+    probes = data.get('probes') if 'network' in flags else None
+    if probes is not None and (not isinstance(probes, list) or len(probes) != 3 or
+                               any(x not in ('response', 'timeout', 'failed') for x in probes)):
+        abort(400)
+    if not checks.receive(flags, data['round'], fp, probes):
+        return '', 409
+    return '', 204
 
 @bp.route('/launch_instance/<int:pid>')
 def launch_instance(pid):

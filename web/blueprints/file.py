@@ -1,4 +1,5 @@
-from flask import Blueprint, abort, send_from_directory
+from flask import Blueprint, abort, request, send_from_directory
+from util.checks import record
 from util.db import db_pool
 
 bp = Blueprint('file', __name__, url_prefix='/files')
@@ -12,4 +13,7 @@ def send_file(key, filename):
     if not file:
         abort(404)
     
-    return send_from_directory('upload', key, as_attachment=True, download_name=filename)
+    response = send_from_directory('upload', key, as_attachment=True, download_name=filename)
+    if request.method == 'GET' and response.status_code in (200, 206):
+        record('download', problem=file['problem_id'], file=file)
+    return response

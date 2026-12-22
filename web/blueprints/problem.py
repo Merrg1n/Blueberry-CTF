@@ -1,5 +1,6 @@
 from flask import Blueprint, render_template, g, flash, request, url_for, redirect, abort, current_app
 from util.coder import parse_tags
+from util.checks import record
 from util.db import db_pool
 from util.flag_check import check_flag
 from traceback import format_exc
@@ -86,6 +87,7 @@ def show_problem_detail(pid):
             checker = task_row['checker']
             is_blood_bonus = task_row['is_blood_bonus']
         
+        record('submit', problem=prob_info['id'], submit=submit_id)
         try:
             res, checker_msg = check_flag(
                 checker, 
@@ -200,7 +202,10 @@ def show_problem_detail(pid):
 
     g.warning_time = datetime.now() + timedelta(seconds=10)
 
-    return render_template('problem/detail.html')
+    page = render_template('problem/detail.html')
+    if request.method == 'GET':
+        record('visit', problem=pid)
+    return page
 
 
 @bp.route('/reset_task/<int:pid>/<int:taskid>')

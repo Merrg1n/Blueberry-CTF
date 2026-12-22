@@ -6,6 +6,9 @@ from util.refresh_config import refresh_config
 import psutil
 import uuid
 import os
+from flask import current_app, session, flash
+from util import checks
+import secrets
 
 bp = Blueprint("admin", __name__, url_prefix="/admin")
 
@@ -42,7 +45,62 @@ def show_site_config():
 
     site_config = {x["config_key"]: x["config_value"] for x in config_list}
 
-    return render_template("admin/site_config.html", site_config=site_config)
+    token = session.setdefault("checks_token", secrets.token_hex(16))
+    return render_template("admin/site_config.html", site_config=site_config,
+                           options=checks.OPTIONS, enabled=checks.settings(), token=token)
+
+
+@bp.post("/checks/settings")
+def set_checks():
+    if not session.get("checks_token") or request.form.get("token") != session["checks_token"]:
+        abort(403)
+    enabled = [key for key in checks.OPTIONS if request.form.get(key) == "yes"]
+    with db_pool.connection() as conn:
+        if enabled and not checks.installed(conn):
+            flash("Install web/util/checks.sql before enabling checks.", "warning")
+            return redirect(url_for("admin.show_site_config"))
+        conn.execute("""
+            INSERT INTO site_config (config_key, config_value) VALUES ('checks', %s)
+            ON CONFLICT (config_key) DO UPDATE SET config_value = excluded.config_value
+        """, [",".join(enabled)])
+    refresh_config()
+    flash("Contest checks updated.", "success")
+    return redirect(url_for("admin.show_site_config"))
+
+
+@bp.get("/checks")
+def show_checks():
+    start = current_app.config.get("START_TIME")
+    uid = request.args.get("uid", type=int)
+    page = max(1, request.args.get("page", 1, type=int))
+    with db_pool.connection() as conn:
+        if not checks.installed(conn):
+            return render_template("admin/checks.html", missing=True)
+        if not start:
+            return render_template("admin/checks.html")
+        if uid is not None:
+            player = conn.execute("SELECT id, username FROM user_info WHERE id = %s", [uid]).fetchone()
+            if not player:
+                abort(404)
+            events = conn.execute("""
+                SELECT e.*, p.title, l.task_id, l.is_accepted
+                FROM check_event e LEFT JOIN problem p ON p.id = e.problem_id
+                LEFT JOIN log_flag l ON l.id = e.submit_id
+                WHERE e.contest = %s AND e.user_id = %s
+                ORDER BY e.id DESC LIMIT 101 OFFSET %s
+            """, [start, uid, (page - 1) * 100]).fetchall()
+            visits = conn.execute("""
+                SELECT problem_id, min(created) AS first_visit, count(*) AS visits
+                FROM check_event WHERE contest = %s AND user_id = %s AND kind = 'visit'
+                GROUP BY problem_id ORDER BY first_visit
+            """, [start, uid]).fetchall()
+            return render_template("admin/checks.html", player=player, visits=visits,
+                                   events=events[:100], more=len(events) > 100, page=page)
+        rows = checks.overview(conn, start)
+    category = request.args.get("filter")
+    if category in checks.ALERTS:
+        rows = [r for r in rows if category in r["alerts"]]
+    return render_template("admin/checks.html", rows=rows, category=category, alerts=checks.ALERTS)
 
 
 @bp.route("/user")

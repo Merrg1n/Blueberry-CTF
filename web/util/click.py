@@ -1,4 +1,5 @@
 from util.db import db_pool
+from pathlib import Path
 import click
 from passlib.hash import bcrypt_sha256
 import os
@@ -6,6 +7,7 @@ import os
 from rich import print
 
 def _drop_schema(conn):
+    conn.execute("DROP TABLE IF EXISTS check_event")
     conn.execute("DROP VIEW IF EXISTS view_user_solve")
     conn.execute("DROP VIEW IF EXISTS view_task_score")
     conn.execute("DROP VIEW IF EXISTS view_task_solve_cnt")
@@ -120,6 +122,7 @@ CREATE TABLE site_config (
     config_value text not null
 )"""
         )
+    conn.execute(Path(__file__).with_name("checks.sql").read_text(encoding="utf-8"))
 
     conn.execute(
             """CREATE VIEW view_task_in_problem AS (

@@ -129,6 +129,29 @@
 
 
 <div class="ui segments">
+    <div class="ui secondary segment">Contest checks</div>
+    <form class="ui form segment" method="post" action="{{ url_for('admin.set_checks') }}">
+        <input type="hidden" name="token" value="{{ token }}">
+        {% if not config.START_TIME or not config.END_TIME or config.START_TIME >= config.END_TIME %}
+        <p>Checks are paused until a valid contest start and end are set.</p>
+        {% endif %}
+        <div class="ui two column stackable grid">
+            {% for key, label in options.items() %}
+            <div class="column">
+                <div class="ui toggle checkbox">
+                    <input type="checkbox" id="check-{{key}}" name="{{key}}" value="yes" {{ 'checked' if key in enabled }}>
+                    <label for="check-{{key}}">{{label}}</label>
+                </div>
+            </div>
+            {% endfor %}
+        </div>
+        <div class="ui divider"></div>
+        <button class="ui button" type="submit"><i class="save icon"></i>Save checks</button>
+        <a href="{{url_for('admin.show_checks')}}">Review activity</a>
+    </form>
+</div>
+
+<div class="ui segments">
     <div class="ui secondary segment">
         Message board
     </div>
