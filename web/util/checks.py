@@ -86,6 +86,7 @@ def record(kind, *, user=None, problem=None, file=None, submit=None):
             VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, (
                 SELECT fingerprint FROM check_event
                 WHERE contest = %s AND user_id = %s AND session_id = %s AND kind = 'poll'
+                AND fingerprint IS NOT NULL
                 AND received > now() - interval '3 minutes' AND %s
                 ORDER BY created DESC LIMIT 1))
         """, [*identity(user["id"]), kind, request.remote_addr, agent, problem,
@@ -109,6 +110,13 @@ def issue(flags):
         """, [*ids, "fingerprint" in flags, ids[0], ids[2]]).fetchone()
         if row:
             return dict(round=row["id"], options=sorted(flags))
+        recent = conn.execute("""
+            SELECT greatest(0, ceil(extract(epoch FROM created + interval '55 seconds' - clock_timestamp()) * 1000))::int AS wait
+            FROM check_event WHERE contest = %s AND session_id = %s AND kind = 'poll'
+            ORDER BY created DESC LIMIT 1
+        """, [ids[0], ids[2]]).fetchone()
+        if recent:
+            return dict(wait=recent["wait"])
 
 
 @best_effort
@@ -154,7 +162,8 @@ ALERTS = {
 
 
 def overview(conn, start):
-    heartbeat = "heartbeat" in active()
+    hb_enabled = "heartbeat" in settings()
+    hb_live = "heartbeat" in active()
     rows = conn.execute("""
         WITH events AS (
             SELECT *, cardinality(array_positions(probes, 'response')) >= 2 AS reachable
@@ -182,7 +191,7 @@ def overview(conn, start):
             GROUP BY fingerprint HAVING count(DISTINCT user_id) > 1
         ), totals AS (
             SELECT user_id, count(*) AS submissions FROM log_flag
-            WHERE submit_time >= %s AND submit_time < %s GROUP BY user_id
+            WHERE submit_time >= %s AND submit_time < coalesce(%s, 'infinity'::timestamp) GROUP BY user_id
         ), players AS (
             SELECT user_id FROM events
             UNION
@@ -198,11 +207,11 @@ def overview(conn, start):
         )
         SELECT s.*, u.username, coalesce(t.submissions, 0) AS submissions,
             a.network, a.parallel, related IS NOT NULL AS shared,
-            %s AND (last_seen IS NULL OR last_seen < now() - interval '3 minutes') AS unknown
+            (%s AND last_seen IS NULL) OR (%s AND last_seen < now() - interval '3 minutes') AS unknown
         FROM summary s JOIN user_info u ON u.id = s.user_id LEFT JOIN activity a USING (user_id)
         LEFT JOIN totals t USING (user_id)
         WHERE NOT u.is_admin ORDER BY latest DESC NULLS LAST
-    """, [start, start, current_app.config.get("END_TIME"), heartbeat, heartbeat]).fetchall()
+    """, [start, start, current_app.config.get("END_TIME"), hb_enabled, hb_enabled, hb_live]).fetchall()
     for row in rows:
         row["alerts"] = [key for key in ALERTS if row[key]]
     return sorted(rows, key=lambda row: not row["alerts"])

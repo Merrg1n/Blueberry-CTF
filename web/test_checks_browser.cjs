@@ -91,3 +91,11 @@ test('stalled task body times out and next heartbeat recovers', async t => {
     await c.advance(65000)
     assert.deepEqual(c.reports,[{round:1}])
 })
+
+test('cooldown wait reschedules within remaining interval', async t => {
+    const c = tab(t, n => n === 1 ? {ok:true, status:200, json:async () => ({wait:15000})} : task('heartbeat'))
+    await c.advance(0)
+    assert.equal(c.reports.length, 0)
+    await c.advance(25000)
+    assert.deepEqual(c.reports,[{round:1}])
+})
