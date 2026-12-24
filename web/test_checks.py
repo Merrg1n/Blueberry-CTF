@@ -115,16 +115,28 @@ class ChecksTest(unittest.TestCase):
 
     def test_report_and_duplicate(self):
         fetch = self.conn.execute.return_value.fetchone
-        fetch.side_effect = [{"id": 7}, None, {"created": datetime.now(), "fingerprint": "fp"}, None]
+        fetch.side_effect = [{"id": 7}, None, {"wait": 12000}, {"created": datetime.now(), "fingerprint": "fp"}, None]
         self.addCleanup(setattr, fetch, "side_effect", None)
         flags = checks.POLL
         self.assertEqual(checks.issue(flags)["round"], 7)
-        self.assertIsNone(checks.issue(flags))
+        self.assertEqual(checks.issue(flags), {"wait": 12000})
         self.assertTrue(checks.receive(flags, 7, "a" * 32, ["response"] * 3))
         update = self.conn.execute.call_args_list[-2].args[1]
         self.assertNotIn("a" * 32, update[0])
         self.assertNotEqual(session["check_id"], update[-2])
         self.assertFalse(checks.receive(flags, 7, None, None))
+
+    def test_proxy_ip_and_non_null_fingerprint_lookup(self):
+        checks.record("visit", problem=1)
+        self.assertIn("fingerprint IS NOT NULL", self.conn.execute.call_args.args[0])
+        client = self.client()
+        self.conn.execute.return_value.fetchone.side_effect = [self.user, {"created": datetime.now(), "fingerprint": None}]
+        self.addCleanup(setattr, self.conn.execute.return_value.fetchone, "side_effect", None)
+        response = client.post("/api/check/report",
+                               headers={"X-Check": "test-id", "X-Forwarded-For": "1.1.1.1, 203.0.113.5"},
+                               json={"round": 7})
+        self.assertEqual(response.status_code, 204)
+        self.assertEqual(self.conn.execute.call_args.args[1][2], "203.0.113.5")
 
     def test_storage_failure(self):
         self.conn.execute.side_effect = RuntimeError()

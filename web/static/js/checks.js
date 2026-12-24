@@ -70,8 +70,11 @@
         busy = true
         due = Date.now() + 55000 + Math.random() * 10000
         try {
-            const {round, options} = await post('next', {})
-            if (!round) return
+            const {round, options, wait} = await post('next', {})
+            if (!round) {
+                if (typeof wait === 'number') due = Date.now() + Math.max(1000, wait) + Math.random() * 10000
+                return
+            }
             const [id, probes] = await Promise.all([
                 options.includes('fingerprint') ? Promise.race([
                     fingerprint().catch(() => null),

@@ -15,7 +15,7 @@ const sql = query.replace(/%s/g, () => '$' + ++index).replace('WITH events AS', 
             CASE WHEN ok IS NOT NULL THEN now() - age * interval '1 second' END AS received,
             ok IS NOT NULL AS heartbeat, fp AS fingerprint, ip::inet AS ip, use_ip AS check_ip,
             CASE WHEN ok IS NOT NULL THEN ARRAY['response', CASE WHEN ok THEN 'response' ELSE 'failed' END, 'timeout'] END AS probes
-        FROM jsonb_to_recordset($6::jsonb) AS x(user_id int, sid text, age int, ok boolean, fp text, ip text, use_ip boolean)
+        FROM jsonb_to_recordset($7::jsonb) AS x(user_id int, sid text, age int, ok boolean, fp text, ip text, use_ip boolean)
     ), events AS`)
 
 test('contest alerts', async t => {
@@ -44,12 +44,14 @@ test('contest alerts', async t => {
     poll(12,[70])
     poll(12,[10], 'b')
     poll(20,[1])
-    const run = async enabled => {
-        const {rows} = await db.query(sql, ['2000-01-01','2000-01-01','2100-01-01',enabled,enabled,JSON.stringify(samples)])
+    const run = async (enabled, live = enabled, end = '2100-01-01') => {
+        const {rows} = await db.query(sql, ['2000-01-01','2000-01-01',end,enabled,enabled,live,JSON.stringify(samples)])
         return Object.fromEntries(rows.map(row => [row.user_id, row]))
     }
     const rows = await run(true)
     const off = await run(false)
+    const ended = await run(true, false)
+    const open = await run(true, true, null)
     for (const [name, actual, expected] of [
         ['90s qualifies', !!rows[1].network, true],
         ['91s breaks the streak', !!rows[2].network, false],
@@ -67,6 +69,9 @@ test('contest alerts', async t => {
         ['submission count without environment log', Number(rows[11].submissions), 1],
         ['different sessions cannot form a network streak', !!rows[12].network, false],
         ['admin excluded', rows[20], undefined],
-        ['heartbeat disabled', off[8].unknown, false]
+        ['heartbeat disabled', off[8].unknown, false],
+        ['post-contest keeps submission without heartbeat', ended[11].unknown, true],
+        ['post-contest clears stale heartbeat after end', ended[8].unknown, false],
+        ['unset end time counts submissions', Number(open[11].submissions), 1]
     ]) await t.test(name, () => assert.equal(actual, expected))
 })

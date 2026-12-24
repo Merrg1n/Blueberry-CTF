@@ -1,4 +1,5 @@
 from flask import Flask, render_template, g, session, request
+from werkzeug.middleware.proxy_fix import ProxyFix
 from hashlib import md5
 from util.db import db_pool
 from util.env import env
@@ -6,6 +7,7 @@ from util.refresh_config import refresh_config
 from util.checks import monitor_page
 
 app = Flask(__name__)
+app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.config["SECRET_KEY"] = env("SECRET_KEY")
 app.config["SESSION_COOKIE_NAME"] = 'session_blueberry'
 app.context_processor(monitor_page)
