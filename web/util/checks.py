@@ -43,10 +43,8 @@ def monitor_page():
     now = datetime.now()
     if not start or not end or start >= end or now >= end:
         return {}
-    flags = settings()
-    return dict(check_options=[label for key, label in OPTIONS.items() if key in flags],
-                check_delay=max(0, int((start - now).total_seconds() * 1000) + 100),
-                check_session=ensure_session() if flags & POLL else None)
+    return dict(check_delay=max(0, int((start - now).total_seconds() * 1000) + 100),
+                check_session=ensure_session() if settings() & POLL else None)
 
 
 def digest(value):
