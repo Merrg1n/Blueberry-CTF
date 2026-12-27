@@ -20,6 +20,11 @@
                 <a class="item {{'active' if menu_active == 'problem'}}" href="{{url_for('admin.show_problem_list')}}">
                     Problems
                 </a>
+                {% if config.LLM_PUBLIC_URL %}
+                <a class="item {{'active' if menu_active == 'llm'}}" href="{{url_for('llm.records')}}">
+                    LLM Audit
+                </a>
+                {% endif %}
             </div>
         </div>
         <div class="thirteen wide column" >

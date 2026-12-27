@@ -1,0 +1,27 @@
+{
+  "deepseek": {
+    "name": "DeepSeek",
+    "base": "https://api.deepseek.com/v1",
+    "routes": ["chat/completions", "responses", "models"]
+  },
+  "deepseek-anthropic": {
+    "name": "DeepSeek · Anthropic",
+    "base": "https://api.deepseek.com/anthropic/v1",
+    "routes": ["messages"]
+  },
+  "qwen": {
+    "name": "阿里云百炼",
+    "base": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    "routes": ["chat/completions", "responses", "models"]
+  },
+  "glm": {
+    "name": "智谱 GLM",
+    "base": "https://open.bigmodel.cn/api/paas/v4",
+    "routes": ["chat/completions", "models"]
+  },
+  "kimi": {
+    "name": "Kimi",
+    "base": "https://api.moonshot.cn/v1",
+    "routes": ["chat/completions", "models"]
+  }
+}

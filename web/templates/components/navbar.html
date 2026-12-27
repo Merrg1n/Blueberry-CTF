@@ -14,6 +14,11 @@
             <a class="{{'active' if nav == 'rankings'}} item" href="/ranking">
                 <span><i class="award icon"></i>Rankings</span>
             </a>
+            {% if config.LLM_PUBLIC_URL and g.user %}
+            <a class="{{'active' if nav == 'llm'}} item" href="{{url_for('llm.access')}}">
+                <span><i class="comments outline icon"></i>LLM</span>
+            </a>
+            {% endif %}
 
             <div class="right menu">
                 {% if g.is_admin %}

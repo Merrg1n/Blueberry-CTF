@@ -16,6 +16,7 @@ RUN echo "deb ${DEBIAN_MIRROR} trixie main" > /etc/apt/sources.list \
         python3-gevent \
         python3-rich \
         python3-pycryptodome \
+        python3-zstandard \
         gunicorn \
     && rm -rf /var/lib/apt/lists/*
 

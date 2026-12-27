@@ -1,0 +1,6 @@
+log_skip /llm/*
+handle /llm/* {
+    reverse_proxy 127.0.0.1:11453 {
+        header_up -Cookie
+    }
+}

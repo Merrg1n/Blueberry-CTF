@@ -312,7 +312,7 @@ def check(s):
                     ["start_time", ""],
                     ["end_time", ""],
                     ["head_tags", ""],
-                    ["player_max_container_num", "4"]
+                    ["player_max_container_num", "2"]
                 ],
             )
 

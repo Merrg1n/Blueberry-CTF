@@ -1,0 +1,157 @@
+import hashlib
+import hmac
+import io
+import json
+import os
+import re
+import time
+from datetime import datetime
+from pathlib import Path
+from urllib.parse import urlsplit
+
+import zstandard
+from flask import Blueprint, abort, current_app, g, render_template, request, send_file
+
+from util.wrapper import admin_required, login_required
+
+bp = Blueprint("llm", __name__)
+catalog = json.loads(Path(os.environ.get("LLM_PROVIDERS", "/providers.json")).read_text())
+audit_dir = Path(os.environ.get("LLM_AUDIT_DIR", "/audit"))
+signing_key = os.environ["LLM_SIGNING_KEY"].encode()
+record_name = re.compile(r"(\d{13})_([a-z0-9-]+)_\d+\.(\d{3})\.([a-z_]+)\.jsonl\.zst")
+
+if len(signing_key) < 32:
+    raise ValueError("LLM_SIGNING_KEY must be at least 32 bytes")
+
+
+@bp.after_request
+def no_cache(response):
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
+@bp.errorhandler(403)
+@bp.errorhandler(404)
+def page_error(error):
+    return render_template(f"pages/errors/{error.code}.html"), error.code
+
+
+@bp.route("/user/llm", methods=["GET", "POST"])
+@login_required
+def access():
+    now = int(time.time())
+    start = current_app.config.get("START_TIME")
+    end = current_app.config.get("END_TIME")
+    first = int(start.timestamp()) if start else now
+    last = int(end.timestamp()) if end else now + 12 * 3600
+    urls = {}
+    available = first <= now < last
+    if request.method == "POST":
+        if not available or request.form.get("ack") != "yes":
+            abort(403)
+        root = current_app.config["LLM_PUBLIC_URL"]
+        parts = urlsplit(root)
+        if parts.scheme != "https" or not parts.hostname or parts.path or parts.username or parts.query or parts.fragment:
+            abort(503)
+        for name, provider in catalog.items():
+            claim = f"{name}/{g.user['id']}.{first}.{last}"
+            signature = hmac.new(signing_key, claim.encode(), hashlib.sha256).hexdigest()
+            suffix = "" if "messages" in provider["routes"] else "/v1"
+            urls[name] = f"{root}/llm/{claim}-{signature}{suffix}"
+    return render_template("llm/access.html", nav="llm", providers=catalog, urls=urls,
+                           available=available, expires=datetime.fromtimestamp(last))
+
+
+@bp.get("/admin/llm")
+@admin_required
+def records():
+    uid = request.args.get("uid", type=int)
+    provider = request.args.get("provider", "")
+    page = max(request.args.get("page", 1, type=int), 1)
+    rows = []
+    for folder in audit_dir.iterdir():
+        if not folder.name.isdecimal() or not folder.is_dir() or (uid is not None and int(folder.name) != uid):
+            continue
+        for name in os.listdir(folder):
+            match = record_name.fullmatch(name)
+            if not match or (provider and provider != match[2]):
+                continue
+            rows.append((name, folder.name, match[2], match[3], match[4]))
+    rows.sort(reverse=True)
+    visible = rows[(page - 1) * 50:page * 50]
+    return render_template("admin/llm.html", providers=catalog, rows=visible, uid=uid, provider=provider,
+                           total=len(rows), page=page, timestamp=timestamp)
+
+
+def timestamp(name):
+    return datetime.fromtimestamp(int(name[:13]) / 1000).strftime("%m-%d %H:%M:%S.%f")[:-3]
+
+
+def pretty(value):
+    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
+
+
+def conversation(body):
+    if not isinstance(body, dict):
+        return
+    for field in ("system", "instructions"):
+        if body.get(field):
+            yield "system", pretty(body[field])
+    messages = body.get("messages", body.get("input", []))
+    if isinstance(messages, str):
+        yield "user", messages
+    elif isinstance(messages, list):
+        for msg in messages:
+            if isinstance(msg, dict):
+                role = msg.get("role") or msg.get("type", "input")
+                yield role, pretty(msg["content"] if set(msg) == {"role", "content"} else msg)
+            else:
+                yield "input", pretty(msg)
+
+
+def deltas(event):
+    if not isinstance(event, dict):
+        return
+    for choice in event.get("choices") or []:
+        delta = choice.get("delta") or {}
+        for key in ("reasoning_content", "content", "tool_calls"):
+            if delta.get(key):
+                yield pretty(delta[key])
+    delta = event.get("delta")
+    if isinstance(delta, str):
+        yield delta
+    elif isinstance(delta, dict):
+        for key in ("thinking", "text", "partial_json"):
+            if delta.get(key):
+                yield pretty(delta[key])
+
+
+@bp.get("/admin/llm/<int:uid>/<name>")
+@admin_required
+def detail(uid, name):
+    match = record_name.fullmatch(name)
+    if not match:
+        abort(404)
+    path = audit_dir / str(uid) / name
+    if not path.is_file():
+        abort(404)
+    if "download" in request.args:
+        return send_file(path, as_attachment=True, mimetype="application/zstd")
+    with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as stream:
+        lines = io.TextIOWrapper(stream, encoding="utf-8")
+        head = json.loads(next(lines))
+        messages = list(conversation(head["request"]))
+        reply = []
+        duration = None
+        for line in lines:
+            item = json.loads(line)
+            if "response" in item:
+                reply.append(pretty(item["response"]))
+            elif "data" in item:
+                reply.extend(deltas(item["data"]))
+            elif "duration_ms" in item:
+                duration = item["duration_ms"]
+    return render_template("admin/llm_detail.html", uid=uid, name=name, stamp=timestamp(name), provider=match[2],
+                           status=match[3], state=match[4], head=head, messages=messages,
+                           reply="".join(reply), duration=duration, pretty=pretty)

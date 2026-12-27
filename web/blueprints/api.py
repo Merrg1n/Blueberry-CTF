@@ -12,33 +12,25 @@ def login_req():
 @bp.route('/launch_instance/<int:pid>')
 def launch_instance(pid):
     uid = g.user['id']
+    container_limit = int(current_app.config['PLAYER_MAX_CONTAINER_NUM'])
 
     with db_pool.connection() as conn:
         problem_info = conn.execute('SELECT * FROM problem WHERE id = %s', [pid]).fetchone()
-        latest_info = conn.execute('SELECT * FROM instance WHERE user_id = %s AND problem_id = %s ORDER BY request_time DESC LIMIT 1', [uid, pid]).fetchone()
-        user_current_container_count = conn.execute("SELECT COUNT(*) as cnt FROM instance WHERE user_id = %s AND status = 'running'", [uid]).fetchone()['cnt']
+        if not problem_info or problem_info['instance_type'] != 'private':
+            abort(418)
+        if not problem_info['is_visible'] and not g.user['is_admin']:
+            abort(418)
 
-    container_limit = int(current_app.config['PLAYER_MAX_CONTAINER_NUM'])
-    if user_current_container_count >= container_limit:
-        flash(f'You can only have {container_limit} running containers.', 'warning')
-        return redirect(url_for('problem.show_problem_detail', pid=pid))
-
-    if not problem_info:
-        abort(418)
-    
-    if problem_info['instance_type'] != 'private':
-        abort(418)
-    
-    if not problem_info['is_visible'] and not g.user['is_admin']:
-        abort(418)
-
-    if latest_info:
-        if latest_info['status'] in ['pending', 'running']:
+        conn.execute("SELECT id FROM user_info WHERE id = %s FOR UPDATE", [uid])
+        active = conn.execute(
+            "SELECT problem_id FROM instance WHERE user_id = %s AND status IN ('pending', 'running')", [uid]
+        ).fetchall()
+        if any(row['problem_id'] == pid for row in active):
             flash('Instance is running.', 'warning')
-            return redirect(url_for('problem.show_problem_detail', pid=pid))
-
-    with db_pool.connection() as conn:
-        conn.execute("INSERT INTO instance(user_id, problem_id, status) VALUES (%s, %s, 'pending')", [uid, pid])
+        elif len(active) >= container_limit:
+            flash(f'You can only have {container_limit} running containers.', 'warning')
+        else:
+            conn.execute("INSERT INTO instance(user_id, problem_id, status) VALUES (%s, %s, 'pending')", [uid, pid])
 
     return redirect(url_for('problem.show_problem_detail', pid=pid))
 

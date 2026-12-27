@@ -1,0 +1,25 @@
+{% extends "admin/adminbase.html" %}
+{% set menu_active = "llm" %}
+{% block body %}
+<style>
+    .audit pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 36em; overflow-y: auto }
+    .audit summary { cursor: pointer }
+</style>
+<div class="audit">
+    <a href="{{ url_for('llm.records', uid=uid) }}">← 选手 #{{ uid }} 的全部请求</a>
+    <a class="ui right floated basic button" href="{{ url_for('llm.detail', uid=uid, name=name, download=1) }}">下载完整记录</a>
+    <h3 class="ui header">{{ provider }} / {{ head.endpoint }}</h3>
+    <p>{{ stamp }}　·　HTTP {{ status }}　·　{{ state }}　·　{{ duration }} ms</p>
+    {% for role, content in messages %}
+    <div class="ui segment">
+        <strong>{{ role }}</strong>
+        <pre>{{ content }}</pre>
+    </div>
+    {% endfor %}
+    <div class="ui secondary segment">
+        <strong>服务商回复</strong>
+        <pre>{{ reply or '没有可显示的文本。请查看完整记录。' }}</pre>
+    </div>
+    <details><summary>完整请求参数</summary><pre>{{ pretty(head.request) }}</pre></details>
+</div>
+{% endblock %}

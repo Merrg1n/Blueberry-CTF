@@ -6,6 +6,7 @@ Features:
 
 - Private containers & private flags for each player
 - Multiple tasks in one problem
+- Optional [LLM gateway and audit log](llm-gateway/README.md) for offline contests
 
 Intro: [Blueberry CTF 的设计、实现和反思](https://www.ruanx.net/blueberry-ctf/)
 

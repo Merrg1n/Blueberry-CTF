@@ -7,6 +7,7 @@ from util.refresh_config import refresh_config
 app = Flask(__name__)
 app.config["SECRET_KEY"] = env("SECRET_KEY")
 app.config["SESSION_COOKIE_NAME"] = 'session_blueberry'
+app.config["LLM_PUBLIC_URL"] = env("LLM_PUBLIC_URL", "").rstrip("/")
 
 
 with app.app_context():
@@ -39,7 +40,7 @@ def prepare_user_data():
 @app.context_processor
 def avatar_processor():
     def avatar_url(user, size):
-        if app.config["USE_GRAVATAR"] == "yes":
+        if app.config["USE_GRAVATAR"] == "yes" and not app.config["LLM_PUBLIC_URL"]:
             hash_hex = md5(user["email"].lower().encode()).hexdigest()
             return f"https://gravatar.pion1eer.workers.dev/avatar/{hash_hex}?s={size}&d=mp"
         else:
@@ -95,6 +96,11 @@ app.register_blueprint(admin.bp)
 from blueprints import api
 
 app.register_blueprint(api.bp)
+
+if app.config["LLM_PUBLIC_URL"]:
+    from blueprints import llm
+
+    app.register_blueprint(llm.bp)
 
 
 from util.click import erase_db, init_db

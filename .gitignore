@@ -4,6 +4,8 @@ __pycache__
 .env
 web/upload/
 pgsql_data/
+llm-audit/
+llm-gateway/gateway.test
 problems/*
 !problems/runma/
 !problems/runma/**

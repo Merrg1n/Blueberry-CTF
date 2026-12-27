@@ -1,0 +1,37 @@
+# 断网比赛的 LLM 网关
+
+选手在 Blueberry 的 **LLM** 页面确认审计范围，复制个人 Base URL，在客户端保留自己的服务商 API Key。个人地址与选手、服务商和比赛时间绑定，不要分享。未配置结束时间时，地址有效期为 12 小时。已签发地址按签发时的时间校验，修改比赛时间后如需立即撤销旧地址，请同时轮换 Web 和网关的签名密钥。
+
+Claude Code 使用 DeepSeek 时，将 **DeepSeek · Anthropic** 的个人 Base URL 原样填入 `ANTHROPIC_BASE_URL`。Claude Code 会自动添加 `/v1/messages`。保留原有的 DeepSeek 模型和 API Key 配置。在断网环境中可设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。
+
+单个网关进程对同一选手的所有服务商合计限制为 4 个在途请求，超出直接返回 HTTP 429。流式请求一直计数到结束或断开。请只运行一个网关实例。单次请求上限 8 MiB，非流式回复上限 16 MiB，单行 SSE 上限 8 MiB，单次请求最长 10 分钟，比赛结束时中止未完成的上游调用。
+
+## 配置
+
+1. 在项目根目录的 `.env` 设置 `LLM_PUBLIC_URL`，例如 `https://ai.ctf.example`，只填写 HTTPS 源地址。设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
+2. 核对 [providers.json](providers.json) 中的国内服务商和接口。可删除不需要的入口。只配置主办方核验过的官方 HTTPS 地址，不能让选手编辑该文件。调整后重启 Web 和网关。客户端请求无法指定上游地址，网关不跟随重定向。
+3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。将 [Nginx 配置片段](../deploy/llm.nginx) 或 [Caddy 配置片段](../deploy/llm.caddy) 引入网关域名的 HTTPS 站点。部署受客户端信任的证书，主站也需 HTTPS。关闭所有中间层对个人 URL、请求头和正文的日志采集，避免 URL 出现在错误报告中。
+4. 从项目根目录使用两个 Compose 文件构建。部署时按原项目的流程启动服务。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。LLM 功能不需要创建数据表。
+
+```sh
+docker compose -f docker-compose.yml -f compose.llm.yml config --quiet
+docker compose -f docker-compose.yml -f compose.llm.yml build web llm_gateway
+```
+
+网关仅发布到本机 `127.0.0.1:11453`。通过 `GET /healthz` 可检查进程。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
+
+通过赛场防火墙限制选手、靶机及主站出网，仅允许网关访问所需服务商。Compose 不会配置赛场防火墙。网关拒绝已知的服务端搜索、远程媒体地址及内置联网工具，普通函数调用和内嵌数据仍可用。赛前请核对服务商实际可用工具。新站每人默认最多 2 个靶机，已有站点按后台 Site 配置执行，排队中的实例也计数。
+
+## 审计
+
+管理员在 **Manage → LLM Audit** 中按选手和厂商筛选，点击时间查看请求和回复，也可下载完整的 Zstandard 压缩 JSON Lines 记录。首行保存接口和请求体，其后保存上游响应或按顺序记录的 SSE 数据及事件行，末行包含耗时。文件名记录时间、服务商、HTTP 状态和是否正常结束。流式预览只拼接可识别的文本和工具输出，完整事件以下载记录为准。用 `zstd -dc 文件名.jsonl.zst` 解压查看。
+
+不记录鉴权头、Cookie 或个人 URL。正文中的本次密钥和常见密钥字段会脱敏，无法保证识别附件或编码文本中的其他秘密。审计包含敏感对话，赛前需向选手说明用途、访问范围和保留期限。文件不会自动删除。请监控剩余磁盘，按比赛约定执行清理。无法开始记录时网关返回 503，传输中途发生存储故障或进程异常退出可能留下未完成的记录。
+
+## 测试
+
+在 `llm-gateway/` 下使用 Go 1.26 执行 `go test -race ./...`。自动测试使用本地模拟上游，不需要服务商密钥。
+
+Web 测试在项目根目录执行 `python3 tests/test_llm.py -v`，使用 Web 镜像中的 Python 依赖和模拟数据库。设置 `TEST_GATEWAY` 为网关可执行文件的绝对路径，`SSL_CERT_FILE` 和 `TEST_TLS_KEY` 分别指向用于本地回环测试的证书和私钥，即可在独立测试容器中运行端到端用例。证书须包含 `127.0.0.1`，测试使用端口 11453。
+
+可选的真实联调仅在 Linux 测试机上运行。先在 `llm-gateway/` 执行 `CGO_ENABLED=0 go test -c -o gateway.test .`，再从项目根目录执行 `bash tests/deepseek.sh`。在隐藏提示中输入临时 Key。默认测试 `deepseek-flash`，可用环境变量 `DEEPSEEK_TEST_MODEL` 指定其他模型 ID。测试先查询模型列表，找不到指定 ID 时会列出可用 ID 并停止。匹配成功后请求两次 DeepSeek Chat Completions，分别验证普通和流式响应，每次最多输出 12 个 token。测试审计写入内存临时目录，结束时自动清理。联调结束后请撤销临时 Key。
