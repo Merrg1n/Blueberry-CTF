@@ -299,3 +299,64 @@ func TestCancelAndRedirect(t *testing.T) {
 		t.Fatal("Interrupted stream did not release its slot or retain data")
 	}
 }
+
+func TestAnthropicToolUseInputAllowed(t *testing.T) {
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		io.WriteString(w, `{"id":"msg_1","type":"message","content":[{"type":"text","text":"ok"}]}`)
+	})
+	path := signed(g, 3, "deepseek-anthropic", "messages", 60)
+	toolUseReq := `{
+		"model": "demo",
+		"max_tokens": 16,
+		"messages": [
+			{"role": "user", "content": "fetch target"},
+			{"role": "assistant", "content": [
+				{"type": "tool_use", "id": "toolu_1", "name": "local_fetch",
+				 "input": {"url": "http://127.0.0.1:8080/flag", "background": true, "type": "url"}}
+			]},
+			{"role": "user", "content": [
+				{"type": "tool_result", "tool_use_id": "toolu_1", "content": "200 OK"}
+			]}
+		]
+	}`
+	r := request(path, toolUseReq)
+	r.Header.Del("Authorization")
+	r.Header.Set("X-Api-Key", testKey)
+	if got := run(g, r).Code; got != 200 {
+		t.Fatalf("Expected Anthropic tool_use input with url to pass, got %d", got)
+	}
+
+	// Media source URL on /messages and top-level input URL on /responses must still be blocked.
+	mediaURL := `{
+		"model": "demo",
+		"max_tokens": 16,
+		"messages": [{"role": "user", "content": [{"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}}]}]
+	}`
+	r2 := request(path, mediaURL)
+	r2.Header.Del("Authorization")
+	r2.Header.Set("X-Api-Key", testKey)
+	if got := run(g, r2).Code; got != 400 {
+		t.Fatalf("Expected remote media url on messages to be rejected, got %d", got)
+	}
+
+	responsesURL := `{"model":"demo","type":"tool_use","input":[{"role":"user","content":[{"type":"input_image","image_url":"https://example.com/a.png"}]}]}`
+	if got := run(g, request(signed(g, 3, "qwen", "responses", 60), responsesURL)).Code; got != 400 {
+		t.Fatalf("Expected remote image_url in responses input to be rejected, got %d", got)
+	}
+}
+
+func TestDuplicateJSONKeysRejected(t *testing.T) {
+	g := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("Unexpected upstream call") })
+	path := signed(g, 4, "deepseek", "chat/completions", 60)
+	for _, body := range []string{
+		`{"model":"demo","messages":[{"role":"user","content":"hi"}],"web_search":true,"web_search":false}`,
+		`{"model":"demo","messages":[{"role":"user","content":"hi"}],"web_search":true,"web_\u0073earch":false}`,
+		`{"model":"demo","messages":[{"role":"user","content":"hi","url":"https://example.com","url":"data:text/plain,ok"}]}`,
+	} {
+		if got := run(g, request(path, body)).Code; got != 400 {
+			t.Errorf("Expected duplicate JSON key payload to return 400, got %d", got)
+		}
+	}
+}
+
