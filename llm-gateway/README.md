@@ -40,8 +40,8 @@ LLM_LISTEN=127.0.0.1:11453
 
 1. 在 `.env` 分别设置 `LLM_SIGNING_KEY`、`LLM_AUDIT_PASSWORD` 和 `LLM_AUDIT_READER_PASSWORD`。每个值独立运行一次 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成这三个值。不要覆盖已有的 `.env`。
 2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
-3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。
-4. 从项目根目录校验配置并构建。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。
+3. 在主机上准备 `llm-audit/`，Web 只读挂载，网关可写。网关禁用了全部 Linux capabilities，运行用户必须能写入该目录及选手子目录。默认用户为 `0:0`，新目录可用 `sudo install -d -m 0700 -o 0 -g 0 llm-audit` 创建。若目录属于普通用户，在 `.env` 中将 `LLM_GATEWAY_USER` 设为对应的 UID 和 GID，例如 `LLM_GATEWAY_USER=1000:1000`。保持 `cap_drop: [ALL]`，不要开放全员写权限。
+4. 从项目根目录校验配置并构建。网关默认使用 `GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct`，下载失败时依次回退，可在 `.env` 中覆盖。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。
 
 ```sh
 docker compose -f docker-compose.yml -f compose.llm.yml config --quiet
@@ -58,7 +58,9 @@ docker compose -f docker-compose.yml -f compose.llm.yml exec -T \
 
 完成初始化后按项目流程使用两个 Compose 文件启动服务。网关通过内部网络 `llm_db` 访问 `db`，使用 `blueberry_audit` 账号，连接池上限 8。Web 的审计查询使用 `blueberry_audit_reader` 账号，每个进程上限 2 个连接。独立部署时网关通过 `PGHOST`、`PGDATABASE`、`PGUSER` 和 `PGPASSWORD` 指定连接，Web 通过 `LLM_AUDIT_HOST` 指定数据库主机，默认是 `db`。
 
-向网关直连端口发送 `GET /healthz`，返回 204 表示进程正常。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
+网关启动时会检查审计根目录，无法写入时会报告运行 UID 并退出。向网关直连端口发送 `GET /healthz`，返回 204 表示可以在该目录创建、写入和删除临时文件，失败时返回 503。此检查不访问数据库或已有选手子目录。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
+
+收到 `SIGTERM` 或 `SIGINT` 后，网关停止接收新连接，等待在途请求自然结束。20 秒后会取消剩余上游请求，并预留最多 7 秒关闭响应文件和更新审计状态。Compose 的停机宽限期为 30 秒。
 
 通过赛场防火墙限制选手、靶机及主站出网，仅允许网关访问所需服务商。Compose 不会配置赛场防火墙。网关拒绝已知的服务端搜索、远程媒体地址及内置联网工具，普通函数调用和内嵌数据仍可用。赛前请核对服务商实际可用工具。新站每人默认最多 2 个靶机，已有站点按后台 Site 配置执行，排队中的实例也计数。
 

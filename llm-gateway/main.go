@@ -13,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -115,6 +117,10 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method == "GET" && r.URL.Path == "/healthz" {
+		if checkAuditDir(g.dir) != nil {
+			reject(w, 503, "Audit storage unavailable")
+			return
+		}
 		w.WriteHeader(204)
 		return
 	}
@@ -149,6 +155,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body []byte
+	var doc map[string]any
 	if r.Method == "POST" {
 		var err error
 		body, err = io.ReadAll(http.MaxBytesReader(w, r.Body, maxBody))
@@ -157,7 +164,12 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			reject(w, 413, "Request exceeds 8 MiB")
 			return
 		}
-		if err != nil || r.Header.Get("Content-Encoding") != "" || !allowed(body, route) {
+		if err != nil || r.Header.Get("Content-Encoding") != "" {
+			reject(w, 400, "Invalid or unsupported offline request")
+			return
+		}
+		doc = parseRequest(body)
+		if !allowed(doc, route) {
 			reject(w, 400, "Invalid or unsupported offline request")
 			return
 		}
@@ -176,7 +188,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route == "messages" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
-	record, err := g.startAudit(ctx, uid, name, route, body, keys, ticket)
+	record, err := g.startAudit(ctx, uid, name, route, doc, keys, ticket)
 	if err != nil {
 		reject(w, 503, "Audit storage unavailable")
 		return
@@ -204,7 +216,29 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	record.relay(w, resp)
 }
 
+func serve(stop context.Context, server *http.Server, listener net.Listener, grace time.Duration) error {
+	requests, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	server.BaseContext = func(net.Listener) context.Context { return requests }
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(listener) }()
+	select {
+	case err := <-done:
+		return err
+	case <-stop.Done():
+		timer := time.AfterFunc(grace, cancel)
+		defer timer.Stop()
+		ctx, finish := context.WithTimeout(context.Background(), grace+7*time.Second)
+		defer finish()
+		return server.Shutdown(ctx)
+	}
+}
+
 func main() {
+	const dir = "audit"
+	if err := checkAuditDir(dir); err != nil {
+		log.Fatalf("Cannot write audit directory as UID %d, check mount ownership and permissions: %v", os.Getuid(), err)
+	}
 	catalog, err := os.ReadFile("providers.json")
 	if err != nil {
 		log.Fatal("Missing provider catalog")
@@ -219,9 +253,18 @@ func main() {
 		log.Fatal("Cannot open audit pool")
 	}
 	server := &http.Server{
-		Addr: ":11453", Handler: newGateway(os.Getenv("LLM_SIGNING_KEY"), "audit", catalog, postgres{pool}),
+		Addr: ":11453", Handler: newGateway(os.Getenv("LLM_SIGNING_KEY"), dir, catalog, postgres{pool}),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
 		WriteTimeout: 11 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
 	}
-	log.Fatal(server.ListenAndServe())
+	stop, unregister := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer unregister()
+	listener, err := net.Listen("tcp", server.Addr)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := serve(stop, server, listener, 20*time.Second); err != nil {
+		log.Fatal(err)
+	}
+	pool.Close()
 }

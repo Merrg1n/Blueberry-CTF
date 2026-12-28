@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -41,6 +42,15 @@ type audit struct {
 }
 
 var keyPattern = regexp.MustCompile("sk-[A-Za-z0-9_-]{16,}")
+
+func checkAuditDir(dir string) error {
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write([]byte{0})
+	return errors.Join(err, f.Close(), os.Remove(f.Name()))
+}
 
 func (a *audit) clean(s string) string {
 	return keyPattern.ReplaceAllString(a.secrets.Replace(s), "[redacted]")
@@ -95,7 +105,7 @@ func redactor(values ...string) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
-func (g *gateway) startAudit(ctx context.Context, uid int64, name, route string, body []byte, keys apiKeys, ticket string) (*audit, error) {
+func (g *gateway) startAudit(ctx context.Context, uid int64, name, route string, doc map[string]any, keys apiKeys, ticket string) (*audit, error) {
 	dir := filepath.Join(g.dir, strconv.FormatInt(uid, 10))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -117,7 +127,7 @@ func (g *gateway) startAudit(ctx context.Context, uid int64, name, route string,
 		secrets: redactor(ticket, keys.bearer, keys.apiKey)}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	if err := a.store.insert(ctx, a, a.payload(body)); err != nil {
+	if err := a.store.insert(ctx, a, a.scrub(doc)); err != nil {
 		z.Close()
 		f.Close()
 		os.Remove(f.Name())

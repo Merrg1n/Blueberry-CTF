@@ -15,7 +15,8 @@ services:
     build:
       context: ./llm-gateway
       args:
-        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        GOPROXY: "${GOPROXY:-https://goproxy.cn|https://proxy.golang.org|direct}"
+    user: "${LLM_GATEWAY_USER:-0:0}"
     restart: unless-stopped
     depends_on:
       db:

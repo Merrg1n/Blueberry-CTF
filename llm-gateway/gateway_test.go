@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -261,6 +262,126 @@ func TestOfflineRoutes(t *testing.T) {
 	}
 	if run(g, request(path, prompt)).Code != 503 {
 		t.Error("Audit outage did not block upstream")
+	}
+}
+
+func TestAuditHealth(t *testing.T) {
+	g := setup(t, nil)
+	health := func() int { return run(g, httptest.NewRequest("GET", "/healthz", nil)).Code }
+	if health() != 204 {
+		t.Fatal("Writable audit directory reported unhealthy")
+	}
+	if entries, err := os.ReadDir(g.dir); err != nil || len(entries) != 0 {
+		t.Fatal("Audit probe left files behind")
+	}
+	g.dir = filepath.Join(g.dir, "missing")
+	if health() != 503 {
+		t.Fatal("Missing audit directory reported healthy")
+	}
+}
+
+func TestAnthropicToolHistory(t *testing.T) {
+	const body = `{"model":"demo","messages":[{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"local","input":{"url":"http://localhost","background":true,"nested":{"type":"url"}}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}]}`
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		if raw, err := io.ReadAll(r.Body); err != nil || string(raw) != body {
+			t.Error("Unexpected request forwarded")
+		}
+	})
+	path := signed(g, 1, "deepseek-anthropic", "messages", 60)
+	if got := run(g, request(path, body)).Code; got != 200 {
+		t.Fatalf("Tool history returned %d", got)
+	}
+	for _, tc := range []struct{ path, body string }{
+		{path, strings.Replace(body, "assistant", "user", 1)},
+		{path, strings.Replace(body, `"type":"tool_result"`, `"type":"image","source":{"type":"url","url":"https://example.invalid/a"}`, 1)},
+		{signed(g, 1, "deepseek", "chat/completions", 60), body},
+		{signed(g, 1, "qwen", "responses", 60), `{"model":"demo","input":[{"type":"input_image","image_url":"https://example.invalid/a"}]}`},
+	} {
+		if got := run(g, request(tc.path, tc.body)).Code; got != 400 {
+			t.Errorf("Expected offline request rejection, got %d", got)
+		}
+	}
+}
+
+func TestStrictRequest(t *testing.T) {
+	g := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("Unexpected upstream call") })
+	path := signed(g, 1, "deepseek", "chat/completions", 60)
+	nested := func(n int) string {
+		return `{"model":"demo","messages":` + strings.Repeat("[", n) + "1" + strings.Repeat("]", n) + "}"
+	}
+	for _, body := range []string{
+		`{"model":"demo","messages":[],"web_search":true,"web_search":false}`,
+		`{"model":"demo","messages":[],"web_search":true,"web_\u0073earch":false}`,
+		`{"model":"demo","messages":[{"content":null,"content":"ok"}]}`,
+		`{"model":"demo","messages":[],"schema":{"a":1,"a":2}}`,
+		prompt + "{}",
+		prompt + "x",
+		strings.Replace(prompt, "你好", "\xff", 1),
+		nested(64),
+	} {
+		if got := run(g, request(path, body)).Code; got != 400 {
+			t.Errorf("Expected 400, got %d for %q", got, body)
+		}
+	}
+	if parseRequest([]byte(nested(63))) == nil {
+		t.Fatal("Rejected valid nesting depth")
+	}
+	doc := parseRequest([]byte(`{"model":"demo","messages":[],"seed":9007199254740993} `))
+	if doc["seed"] != json.Number("9007199254740993") {
+		t.Fatal("Lost precision in request audit")
+	}
+}
+
+func TestShutdownFinalizesStream(t *testing.T) {
+	for _, state := range []string{"complete", "interrupted"} {
+		t.Run(state, func(t *testing.T) {
+			release := make(chan struct{})
+			g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				io.WriteString(w, "data: {\"delta\":\"partial\"}\n\n")
+				w.(http.Flusher).Flush()
+				select {
+				case <-release:
+					io.WriteString(w, "data: [DONE]\n\n")
+				case <-r.Context().Done():
+				}
+			})
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := &http.Server{Handler: g}
+			grace := 20 * time.Millisecond
+			if state == "complete" {
+				grace = 3 * time.Second
+				server.RegisterOnShutdown(func() { close(release) })
+			}
+			ctx, stop := context.WithCancel(t.Context())
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- serve(ctx, server, listener, grace) }()
+			url := "http://" + listener.Addr().String() + signed(g, 1, "deepseek", "chat/completions", 60)
+			req, _ := http.NewRequest("POST", url, strings.NewReader(prompt))
+			req.Header.Set("Authorization", "Bearer "+testKey)
+			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			stop()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			raw := readAudit(t, g.dir, "1/*.jsonl.zst")
+			if !strings.Contains(raw, "partial") || !strings.Contains(raw, "duration_ms") || strings.Contains(raw, "[DONE]") != (state == "complete") {
+				t.Fatalf("Unexpected stream audit: %s", raw)
+			}
+			var got any
+			g.store.(*testStore).states.Range(func(_, value any) bool { got = value; return false })
+			if got != "200."+state {
+				t.Fatalf("Unexpected final state: %v", got)
+			}
+		})
 	}
 }
 

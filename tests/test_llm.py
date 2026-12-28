@@ -35,6 +35,7 @@ database = MagicMock()
 sys.modules["util.db"] = database
 from app import app
 from util import llm_audit
+from util.refresh_config import refresh_config
 unittest.addModuleCleanup(llm_audit.pool.close)
 
 connection = database.db_pool.connection.return_value.__enter__.return_value
@@ -104,6 +105,39 @@ class WebTests(unittest.TestCase):
         for start, end in [(datetime.now()+timedelta(days=1), None), (None, datetime.now()-timedelta(days=1))]:
             app.config.update(START_TIME=start, END_TIME=end)
             self.assertEqual(self.add_url(url).status_code, 403)
+
+    def test_contest_calendar(self):
+        def configure(start, end):
+            connection.execute.return_value.fetchall.return_value = [
+                {"config_key": "start_time", "config_value": start},
+                {"config_key": "end_time", "config_value": end},
+            ]
+            with app.app_context():
+                refresh_config()
+
+        configure("December 5, 2026 9:05", "December 5, 2026 14:00")
+        start = datetime(2026, 12, 5, 9, 5)
+        end = datetime(2026, 12, 5, 14)
+        self.assertEqual(app.config["START_TIME"], start)
+        self.assertEqual(app.config["END_TIME"], end)
+        url = "https://api.deepseek.com/v1"
+        with patch("blueprints.problem.datetime") as clock:
+            clock.now.return_value = start - timedelta(seconds=1)
+            self.assertEqual(self.client.get("/problem/").status_code, 425)
+        with patch("blueprints.llm.time") as clock:
+            clock.time.return_value = start.timestamp() - 1
+            self.assertEqual(self.add_url(url).status_code, 403)
+            clock.time.return_value = start.timestamp()
+            self.assertIn(f"/17.{int(start.timestamp())}.{int(end.timestamp())}-", self.add_url(url).text)
+            clock.time.return_value = end.timestamp()
+            self.assertEqual(self.add_url(url).status_code, 403)
+
+        configure("December 5, 2026 9:05 AM", "December 5, 2026 2:00 PM")
+        self.assertEqual(app.config["START_TIME"], start)
+        self.assertEqual(app.config["END_TIME"], end)
+        configure("", "invalid")
+        self.assertIsNone(app.config["START_TIME"])
+        self.assertIsNone(app.config["END_TIME"])
 
     def test_saved_addresses(self):
         page = self.add_url("https://api.deepseek.com/v1")

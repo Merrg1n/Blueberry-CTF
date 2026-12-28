@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
+	"unicode/utf8"
 )
 
 type apiKeys struct {
@@ -49,11 +52,68 @@ func (keys apiKeys) apply(h http.Header, route string) {
 	h.Set("Authorization", "Bearer "+key)
 }
 
-func allowed(body []byte, route string) bool {
-	var doc map[string]any
-	if json.Unmarshal(body, &doc) != nil {
-		return false
+func decodeValue(d *json.Decoder, depth int) (any, bool) {
+	token, err := d.Token()
+	if err != nil {
+		return nil, false
 	}
+	delim, container := token.(json.Delim)
+	if !container {
+		return token, true
+	}
+	if depth >= 64 {
+		return nil, false
+	}
+	switch delim {
+	case '{':
+		obj := make(map[string]any)
+		for d.More() {
+			key, err := d.Token()
+			name, ok := key.(string)
+			if _, exists := obj[name]; err != nil || !ok || exists {
+				return nil, false
+			}
+			value, ok := decodeValue(d, depth+1)
+			if !ok {
+				return nil, false
+			}
+			obj[name] = value
+		}
+		end, err := d.Token()
+		return obj, err == nil && end == json.Delim('}')
+	case '[':
+		list := []any{}
+		for d.More() {
+			value, ok := decodeValue(d, depth+1)
+			if !ok {
+				return nil, false
+			}
+			list = append(list, value)
+		}
+		end, err := d.Token()
+		return list, err == nil && end == json.Delim(']')
+	}
+	return nil, false
+}
+
+func parseRequest(body []byte) map[string]any {
+	if !utf8.Valid(body) {
+		return nil
+	}
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.UseNumber()
+	value, ok := decodeValue(d, 0)
+	if !ok {
+		return nil
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil
+	}
+	doc, _ := value.(map[string]any)
+	return doc
+}
+
+func allowed(doc map[string]any, route string) bool {
 	model, _ := doc["model"].(string)
 	field := "messages"
 	if route == "responses" {
@@ -81,22 +141,28 @@ func allowed(body []byte, route string) bool {
 			}
 		}
 	}
-	return offline(doc, 0)
+	return offline(doc, route)
 }
 
-func offline(node any, depth int) bool {
-	if depth > 64 {
-		return false
-	}
+func offline(node any, scope string) bool {
 	switch v := node.(type) {
 	case []any:
 		for _, entry := range v {
-			if !offline(entry, depth+1) {
+			if !offline(entry, scope) {
 				return false
 			}
 		}
 	case map[string]any:
 		for k, child := range v {
+			next := ""
+			switch {
+			case scope == "messages" && k == "messages":
+				next = "message"
+			case scope == "message" && v["role"] == "assistant" && k == "content":
+				next = "assistant_block"
+			case scope == "assistant_block" && v["type"] == "tool_use" && k == "input":
+				continue
+			}
 			switch strings.ToLower(k) {
 			case "input_schema", "parameters", "schema":
 				continue
@@ -114,7 +180,7 @@ func offline(node any, depth int) bool {
 					return false
 				}
 			}
-			if !offline(child, depth+1) {
+			if !offline(child, next) {
 				return false
 			}
 		}

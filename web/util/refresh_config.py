@@ -8,10 +8,13 @@ def refresh_config():
             k, v = row['config_key'].upper(), row['config_value']
 
             if k.endswith('_TIME'):
-                try:
-                    v = datetime.strptime(v, "%B %d, %Y %I:%M %p")
-                except Exception:
+                for fmt in ("%B %d, %Y %H:%M", "%B %d, %Y %I:%M %p"):
+                    try:
+                        v = datetime.strptime(v, fmt)
+                        break
+                    except ValueError:
+                        continue
+                else:
                     v = None
 
             current_app.config[k] = v
-            # print('config:', k, '=', v)
