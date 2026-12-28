@@ -1,3 +1,5 @@
+FROM docker:29-cli AS docker_cli
+
 FROM debian:trixie-slim
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -16,6 +18,8 @@ RUN echo "deb ${DEBIAN_MIRROR} trixie main" > /etc/apt/sources.list \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
+COPY --from=docker_cli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=docker_cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY docker-backend.py /app/docker-backend.py
 
 CMD ["python3", "docker-backend.py"]

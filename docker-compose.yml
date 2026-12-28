@@ -65,6 +65,7 @@ services:
       INSTANCE_PORT_END: ${INSTANCE_PORT_END}
     volumes:
       - ./instance-manager:/app
+      - ./problems:/problems:ro
       - /var/run/docker.sock:/var/run/docker.sock
 
   adminer:

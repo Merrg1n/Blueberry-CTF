@@ -151,6 +151,11 @@
                 </div>
 
                 <script>check_status();</script>
+                {% elif g.instance.status == "failed" %}
+                <div class="ui negative message" role="alert">
+                    <div class="header">Instance failed to start</div>
+                    <p>Please try again or contact an administrator.</p>
+                </div>
                 {% elif g.instance.status == "running" %}
                 {% set is_show_launch = False %}
                 {% if g.instance.end_time < g.warning_time %}

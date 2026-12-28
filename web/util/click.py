@@ -217,71 +217,6 @@ def do_init_db():
                 return
         else:
             _create_schema(conn)
-        conn.execute(
-            "INSERT INTO problem(title, description, tag, is_visible) VALUES (%s, %s, %s, true)",
-            [
-                "签到",
-                "机器猫的神必测试题！\n\nTask 1: 交给我一个 [1000, 2000] 范围内的质数，我就算你通过这题。\nTask 2: flag 是 `flag{aloha-lilac}`\nTask 3: flag 也是 `flag{aloha-lilac}`，但我们有无敌的 WAF，它会删掉你提交的字符串中的 `flag` 子串。所以你不可能通过本题！",
-                "crypto | math",
-            ],
-        )
-
-        conn.execute(
-            "INSERT INTO problem(title, description, is_visible, instance_type, docker_config) VALUES (%s, %s, true, %s, %s)",
-            [
-                "跑马场",
-                "送🐴啦！送🐴啦！flag 在环境变量。",
-                "private",
-                '{"image": "runma-app", "mem_limit": "50m"}',
-            ],
-        )
-
-        tasks = [
-            [
-                1,
-                30,
-                """
-def is_prime(num):
-  for p in range(2, num):
-    if num % p == 0:
-      return False, f'No, we found a factor {p}'
-    if p*p > num:
-      return True, f'OK, {num} is a prime number'
-
-def check(num):
-  try:
-    num = num.replace('flag{', '').replace('}', '')
-    num = int(num)
-  except Exception:
-    return False, 'give me a number!'  
-  if num < 1000 or num > 2000:
-    return False, 'num not in [1000, 2000]'
-
-  return is_prime(num)  
-""",
-            ],
-            [1, 30, 'check = lambda x: x == "flag{aloha-lilac}"'],
-            [
-                1,
-                40,
-                """
-def check(s):
-  s = s.replace('flag', '')
-  if s == 'flag{aloha-lilac}':
-    return True
-  else:
-    return False, 'Your flag: ' + s
-""",
-            ],
-            [2, 100, "def check(s):\n    return s == dynamic_flag"],
-        ]
-
-        with conn.cursor() as cursor:
-            cursor.executemany(
-                "INSERT INTO task(problem_id, base_point, checker) VALUES (%s, %s, %s)",
-                tasks,
-            )
-
         admin_user = os.getenv("INIT_ADMIN_USER")
         admin_passwd = os.getenv("INIT_ADMIN_PASSWORD")
         if not admin_user or not admin_passwd:
@@ -290,8 +225,6 @@ def check(s):
             )
 
         print(f'admin user: [blue]{admin_user}[/blue]')
-        print(f'password: [red]{admin_passwd}[/red]')
-        print(f'INIT_ADMIN_USER={admin_user} INIT_ADMIN_PASSWORD={admin_passwd}')
 
         conn.execute(
             "INSERT INTO user_info(email, username, password, is_admin, is_visible) VALUES (%s, %s, %s, true, false)",
@@ -304,8 +237,8 @@ def check(s):
                 [
                     ["site_name", "Blueberry CTF"],
                     ["message_board", "实力，我的**实力**！"],
-                    ["use_gravatar", "yes"],
-                    ["use_local_resources", "no"],
+                    ["use_gravatar", "no"],
+                    ["use_local_resources", "yes"],
                     ["is_allow_register", "yes"],
                     ["decay_lambda", "15"],
                     ["userinfo_extra_fields", "[]"],

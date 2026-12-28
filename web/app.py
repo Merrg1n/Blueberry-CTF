@@ -59,17 +59,17 @@ def show_index():
 
 @app.errorhandler(404)
 def show_404(_):
-    return render_template("pages/errors/404.html")
+    return render_template("pages/errors/404.html"), 404
 
 
 @app.errorhandler(403)
 def show_403(_):
-    return render_template("pages/errors/403.html")
+    return render_template("pages/errors/403.html"), 403
 
 
 @app.errorhandler(418)
 def show_418(_):
-    return render_template("pages/errors/418.html")
+    return render_template("pages/errors/418.html"), 418
 
 
 from blueprints import user

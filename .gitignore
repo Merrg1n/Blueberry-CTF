@@ -1,9 +1,12 @@
 __pycache__
+instance-manager/.instances/
 .DS_Store
 .vscode
 .env
 web/upload/
 pgsql_data/
+output/
+outputs/
 problems/*
 !problems/runma/
 !problems/runma/**

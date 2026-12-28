@@ -15,13 +15,6 @@ def launch_instance(pid):
 
     with db_pool.connection() as conn:
         problem_info = conn.execute('SELECT * FROM problem WHERE id = %s', [pid]).fetchone()
-        latest_info = conn.execute('SELECT * FROM instance WHERE user_id = %s AND problem_id = %s ORDER BY request_time DESC LIMIT 1', [uid, pid]).fetchone()
-        user_current_container_count = conn.execute("SELECT COUNT(*) as cnt FROM instance WHERE user_id = %s AND status = 'running'", [uid]).fetchone()['cnt']
-
-    container_limit = int(current_app.config['PLAYER_MAX_CONTAINER_NUM'])
-    if user_current_container_count >= container_limit:
-        flash(f'You can only have {container_limit} running containers.', 'warning')
-        return redirect(url_for('problem.show_problem_detail', pid=pid))
 
     if not problem_info:
         abort(418)
@@ -32,12 +25,25 @@ def launch_instance(pid):
     if not problem_info['is_visible'] and not g.user['is_admin']:
         abort(418)
 
-    if latest_info:
-        if latest_info['status'] in ['pending', 'running']:
+    with db_pool.connection() as conn:
+        conn.execute("SELECT pg_advisory_xact_lock(1, %s)", [uid])
+        latest_info = conn.execute(
+            "SELECT * FROM instance WHERE user_id = %s AND problem_id = %s ORDER BY request_time DESC LIMIT 1",
+            [uid, pid],
+        ).fetchone()
+        if latest_info and latest_info['status'] in ['pending', 'running']:
             flash('Instance is running.', 'warning')
             return redirect(url_for('problem.show_problem_detail', pid=pid))
 
-    with db_pool.connection() as conn:
+        container_limit = int(current_app.config['PLAYER_MAX_CONTAINER_NUM'])
+        user_active_instance_count = conn.execute(
+            "SELECT COUNT(*) as cnt FROM instance WHERE user_id = %s AND status IN ('pending', 'running')",
+            [uid],
+        ).fetchone()['cnt']
+        if user_active_instance_count >= container_limit:
+            flash(f'You can only have {container_limit} active or starting instances.', 'warning')
+            return redirect(url_for('problem.show_problem_detail', pid=pid))
+
         conn.execute("INSERT INTO instance(user_id, problem_id, status) VALUES (%s, %s, 'pending')", [uid, pid])
 
     return redirect(url_for('problem.show_problem_detail', pid=pid))

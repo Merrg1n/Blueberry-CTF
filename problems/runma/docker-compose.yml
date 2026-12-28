@@ -1,13 +1,18 @@
-version: "3.1"
-
+name: runma
 services:
   app:
     build: ./src
-    restart: always
+    image: runma-app:latest
+    restart: unless-stopped
     ports:
       - "24007:80"
-    # volumes:
-    #   - ./src/app:/var/www/html
+    environment:
+      FLAG1: ${FLAG1:-runma-preview}
+    healthcheck:
+      test: ["CMD", "php", "-r", "exit(@file_get_contents('http://127.0.0.1/') === false ? 1 : 0);"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
     deploy:
       resources:
         limits:
