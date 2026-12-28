@@ -83,12 +83,16 @@ def show_checks():
             if not player:
                 abort(404)
             events = conn.execute("""
-                SELECT e.*, p.title, l.task_id, l.is_accepted
+                SELECT e.*, p.title, l.task_id, l.is_accepted,
+                    e.created > clock_timestamp() - interval '30 seconds' AS pending
                 FROM check_event e LEFT JOIN problem p ON p.id = e.problem_id
                 LEFT JOIN log_flag l ON l.id = e.submit_id
                 WHERE e.contest = %s AND e.user_id = %s
                 ORDER BY e.id DESC LIMIT 101 OFFSET %s
             """, [start, uid, (page - 1) * 100]).fetchall()
+            for event in events:
+                if event.get("probes"):
+                    event["verified"] = sum(p.endswith(" verified") for p in event["probes"])
             visits = conn.execute("""
                 SELECT problem_id, min(created) AS first_visit, count(*) AS visits
                 FROM check_event WHERE contest = %s AND user_id = %s AND kind = 'visit'
@@ -98,9 +102,10 @@ def show_checks():
                                    events=events[:100], more=len(events) > 100, page=page)
         rows = checks.overview(conn, start)
     category = request.args.get("filter")
-    if category in checks.ALERTS:
-        rows = [r for r in rows if category in r["alerts"]]
-    return render_template("admin/checks.html", rows=rows, category=category, alerts=checks.ALERTS)
+    filters = checks.ALERTS | checks.NOTES
+    if category in filters:
+        rows = [r for r in rows if r[category]]
+    return render_template("admin/checks.html", rows=rows, category=category, alerts=filters)
 
 
 @bp.route("/user")

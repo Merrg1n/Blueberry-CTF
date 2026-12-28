@@ -43,12 +43,13 @@
                 {% if e.is_accepted is none %}Pending{% elif e.is_accepted %}Accepted{% else %}Rejected{% endif %}
             {% elif e.kind == 'download' %}<br>#{{e.file_id}} {{e.filename}}
             {% elif e.kind == 'poll' %}
-                {% if not e.received %}No report
+                {% if not e.received %}{{ 'Awaiting report' if e.pending else 'No report' }}
                 {% else %}
                     {{e.received.strftime('%H:%M:%S')}} {{ 'Heartbeat' if e.heartbeat }}
                     {% if e.fp_requested and not e.fingerprint %}<br>Fingerprint unavailable{% endif %}
                     {% if e.probes %}
-                    {% for site in ['Baidu', 'QQ', 'JD'] %}<br>{{site}} &middot; {{e.probes[loop.index0]}}{% endfor %}
+                        <br>{% if e.verified %}Resources verified {{e.verified}}/{{e.probes|length}}{% else %}Network access unconfirmed{% endif %}
+                        {% for probe in e.probes %}<br>{{probe}}{% endfor %}
                     {% endif %}
                 {% endif %}
             {% endif %}
@@ -68,15 +69,18 @@
     {% endfor %}
 </div>
 <table class="ui compact selectable table" style="overflow-wrap:anywhere">
-    <thead><tr><th>Player</th><th>Review</th><th>Last heartbeat</th><th>Submissions</th><th>Activity</th></tr></thead>
+    <thead><tr><th>Player</th><th>Review</th><th>Last poll / heartbeat</th><th>Submissions</th><th>Activity</th></tr></thead>
     <tbody>{% for row in rows %}
     <tr>
         <td><a href="{{url_for('admin.show_user_detail', uid=row.user_id)}}">#{{row.user_id}} {{row.username}}</a></td>
         <td>
-            {% for key in row.alerts %}<div class="ui tiny basic label">{{alerts[key]}}</div>{% else %}-{% endfor %}
+            {% if not row.alerts and not row.notes %}-{% endif %}
+            {% for key in row.alerts %}<div class="ui tiny basic label">{{alerts[key]}}</div>{% endfor %}
+            {% for key in row.notes %}<div><small>{{alerts[key]}}</small></div>{% endfor %}
             {% if row.related %}<br>Account groups {{row.related|join(' ')}}{% endif %}
         </td>
-        <td>{{row.last_seen.strftime('%m-%d %H:%M:%S') if row.last_seen else '-'}}</td>
+        <td>{{row.last_poll.strftime('%m-%d %H:%M:%S') if row.last_poll else '-'}}<br>
+            {{row.last_seen.strftime('%m-%d %H:%M:%S') if row.last_seen else '-'}}</td>
         <td>{{row.submissions}}</td>
         <td><a href="{{url_for('admin.show_checks', uid=row.user_id)}}"><i class="history icon"></i>Timeline</a></td>
     </tr>

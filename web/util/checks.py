@@ -2,13 +2,24 @@ import hmac
 import secrets
 from datetime import datetime
 from functools import wraps
+from urllib.parse import urlsplit
 
 from flask import current_app, g, request, session
 from util.db import db_pool
 
+PROBE_SITES = [
+    dict(url="https://pss.bdstatic.com/static/superman/img/topnav/newbaike-889054f349.png",
+         integrity="sha256-LbqSr89FNfdLW4vbgQFOWDpb+cmpi4A/FXsMPlyZcQk="),
+    dict(url="https://img.alicdn.com/tps/i3/T1OjaVFl4dXXa.JOZB-114-114.png",
+         integrity="sha256-xsVxdLKPksO1v2SwILqENoYt5wkcI4yomPJS7W06yLU="),
+    dict(url="https://storage.360buyimg.com/retail-mall/mall-common-component/favicon.ico",
+         integrity="sha256-1xvK5yFONAHUKvi49KKI2iX9xyYB51klhuVZbkX0gbo="),
+]
+PROBE_HOSTS = [urlsplit(site["url"]).hostname for site in PROBE_SITES]
+
 OPTIONS = {
     "fingerprint": "Browser fingerprints",
-    "network": "Internet checks (Baidu, QQ, JD)",
+    "network": "Network checks (" + ", ".join(PROBE_HOSTS) + ")",
     "heartbeat": "Online heartbeat",
     "ip": "IP changes",
     "login": "Successful logins",
@@ -99,15 +110,18 @@ def issue(flags):
         conn.execute("SET LOCAL statement_timeout = '750ms'")
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", [ids[2]])
         row = conn.execute("""
-            INSERT INTO check_event (contest, user_id, session_id, kind, fp_requested)
-            SELECT %s, %s, %s, 'poll', %s
+            INSERT INTO check_event (contest, user_id, session_id, kind, fp_requested, heartbeat)
+            SELECT %s, %s, %s, 'poll', %s, %s
             WHERE NOT EXISTS (
                 SELECT 1 FROM check_event WHERE contest = %s AND session_id = %s
                 AND kind = 'poll' AND created > clock_timestamp() - interval '50 seconds')
             RETURNING id
-        """, [*ids, "fingerprint" in flags, ids[0], ids[2]]).fetchone()
+        """, [*ids, "fingerprint" in flags, "heartbeat" in flags, ids[0], ids[2]]).fetchone()
         if row:
-            return dict(round=row["id"], options=sorted(flags))
+            task = dict(round=row["id"], options=sorted(flags))
+            if "network" in flags:
+                task["sites"] = PROBE_SITES
+            return task
         recent = conn.execute("""
             SELECT greatest(0, ceil(extract(epoch FROM created + interval '55 seconds' - clock_timestamp()) * 1000))::int AS wait
             FROM check_event WHERE contest = %s AND session_id = %s AND kind = 'poll'
@@ -121,13 +135,15 @@ def issue(flags):
 def receive(flags, number, fingerprint, probes):
     ids = identity(g.user["id"])
     ip = request.remote_addr if "ip" in flags else None
+    if probes:
+        probes = [f"{host} {status}" for host, status in zip(PROBE_HOSTS, probes)]
     if fingerprint:
         fingerprint = "3.4.2:" + digest(fingerprint)
     with db_pool.connection(timeout=1) as conn:
         conn.execute("SET LOCAL statement_timeout = '750ms'")
         updated = conn.execute("""
             UPDATE check_event SET received = clock_timestamp(), fingerprint = CASE WHEN fp_requested THEN %s END, probes = %s,
-                ip = %s, heartbeat = %s, check_ip = %s
+                ip = %s, heartbeat = heartbeat AND %s, check_ip = %s
             WHERE contest = %s AND user_id = %s AND session_id = %s
               AND id = %s AND kind = 'poll' AND received IS NULL
               AND created > clock_timestamp() - interval '30 seconds'
@@ -154,8 +170,12 @@ ALERTS = {
     "multiple": "Multiple fingerprints",
     "parallel": "Concurrent sessions",
     "changed": "IP change",
-    "network": "Possible internet access",
-    "unknown": "Heartbeat unknown",
+    "network": "Repeated external resource access",
+    "unknown": "Submitted without heartbeat",
+    "missed": "Missed reports",
+}
+NOTES = {
+    "paused": "No polls for 6 min",
 }
 
 
@@ -164,21 +184,27 @@ def overview(conn, start):
     hb_live = "heartbeat" in active()
     rows = conn.execute("""
         WITH events AS (
-            SELECT *, cardinality(array_positions(probes, 'response')) >= 2 AS reachable
-            FROM check_event WHERE contest = %s
+            SELECT * FROM check_event WHERE contest = %s
         ), rounds AS (
-            SELECT user_id, reachable AND lag(reachable) OVER w
-                AND created - lag(created) OVER w <= interval '90 seconds' AS online,
+            SELECT user_id, verified AND lag(verified) OVER w AS online,
+                heartbeat AND received IS NULL AND lag(heartbeat AND received IS NULL) OVER w
+                AND created <= now() - interval '30 seconds' AS missed,
                 heartbeat AND received IS NOT NULL
                 AND received - lag(received) OVER w <= interval '90 seconds'
                 AND lag(heartbeat) OVER w AS sustained, created, session_id,
                 lag(created) OVER w AS previous
-            FROM events WHERE kind = 'poll'
+            FROM events CROSS JOIN LATERAL (
+                SELECT count(*) >= 2 AS verified
+                FROM unnest(probes) p WHERE split_part(p, ' ', 2) = 'verified'
+            ) results WHERE kind = 'poll'
             WINDOW w AS (PARTITION BY user_id, session_id ORDER BY created)
         ), activity AS (
-            SELECT user_id, bool_or(online) AS network, bool_or(concurrent) AS parallel
+            SELECT user_id, bool_or(online AND consecutive) AS network,
+                bool_or(concurrent) AS parallel,
+                max(created) FILTER (WHERE missed AND consecutive) AS last_miss, max(created) AS last_poll
             FROM (
-                SELECT *, sustained AND session_id <> lag(session_id) OVER w
+                SELECT *, created - previous <= interval '90 seconds' AS consecutive,
+                    sustained AND session_id <> lag(session_id) OVER w
                     AND previous < lag(created) OVER w
                     AND created - lag(created) OVER w < interval '60 seconds' AS concurrent
                 FROM rounds WINDOW w AS (PARTITION BY user_id, sustained ORDER BY created)
@@ -188,7 +214,7 @@ def overview(conn, start):
             FROM events WHERE fingerprint IS NOT NULL
             GROUP BY fingerprint HAVING count(DISTINCT user_id) > 1
         ), totals AS (
-            SELECT user_id, count(*) AS submissions FROM log_flag
+            SELECT user_id, count(*) AS submissions, min(submit_time) AS first_submit FROM log_flag
             WHERE submit_time >= %s AND submit_time < coalesce(%s, 'infinity'::timestamp) GROUP BY user_id
         ), players AS (
             SELECT user_id FROM events
@@ -204,12 +230,18 @@ def overview(conn, start):
             GROUP BY user_id
         )
         SELECT s.*, u.username, coalesce(t.submissions, 0) AS submissions,
-            a.network, a.parallel, related IS NOT NULL AS shared,
-            (%s AND last_seen IS NULL) OR (%s AND last_seen < now() - interval '3 minutes') AS unknown
-        FROM summary s JOIN user_info u ON u.id = s.user_id LEFT JOIN activity a USING (user_id)
+            a.network, a.parallel, a.last_poll, related IS NOT NULL AS shared,
+            hb_enabled AND last_seen IS NULL AND first_submit IS NOT NULL
+                AND (NOT hb_live OR first_submit <= now() - interval '30 seconds') AS unknown,
+            hb_live AND last_miss IS NOT NULL AND last_miss >= now() - interval '6 minutes'
+                AND (last_seen IS NULL OR last_seen < last_miss) AS missed,
+            hb_live AND last_poll IS NOT NULL AND last_poll < now() - interval '6 minutes' AS paused
+        FROM summary s CROSS JOIN (SELECT %s::boolean AS hb_enabled, %s::boolean AS hb_live) flags
+        JOIN user_info u ON u.id = s.user_id LEFT JOIN activity a USING (user_id)
         LEFT JOIN totals t USING (user_id)
         WHERE NOT u.is_admin ORDER BY latest DESC NULLS LAST
     """, [start, start, current_app.config.get("END_TIME"), hb_enabled, hb_enabled, hb_live]).fetchall()
     for row in rows:
         row["alerts"] = [key for key in ALERTS if row[key]]
+        row["notes"] = [key for key in NOTES if row[key]]
     return sorted(rows, key=lambda row: not row["alerts"])

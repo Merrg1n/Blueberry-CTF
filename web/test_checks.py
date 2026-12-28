@@ -118,13 +118,39 @@ class ChecksTest(unittest.TestCase):
         fetch.side_effect = [{"id": 7}, None, {"wait": 12000}, {"created": datetime.now(), "fingerprint": "fp"}, None]
         self.addCleanup(setattr, fetch, "side_effect", None)
         flags = checks.POLL
-        self.assertEqual(checks.issue(flags)["round"], 7)
+        self.assertEqual(checks.issue(flags), {"round": 7, "options": sorted(flags), "sites": checks.PROBE_SITES})
         self.assertEqual(checks.issue(flags), {"wait": 12000})
-        self.assertTrue(checks.receive(flags, 7, "a" * 32, ["response"] * 3))
+        self.assertTrue(checks.receive(flags, 7, "a" * 32, ["verified", "failed", "timeout"]))
         update = self.conn.execute.call_args_list[-2].args[1]
         self.assertNotIn("a" * 32, update[0])
+        self.assertEqual(update[1], ["pss.bdstatic.com verified", "img.alicdn.com failed",
+                                     "storage.360buyimg.com timeout"])
         self.assertNotEqual(session["check_id"], update[-2])
         self.assertFalse(checks.receive(flags, 7, None, None))
+
+    def test_probe_settings(self):
+        self.conn.execute.return_value.fetchone.return_value = {"id": 7}
+        self.assertEqual(checks.issue({"heartbeat"}), {"round": 7, "options": ["heartbeat"]})
+        sites = checks.issue({"network"})["sites"]
+        self.assertEqual(len(sites), 3)
+        self.assertEqual(len(set(checks.PROBE_HOSTS)), 3)
+        for site in sites:
+            self.assertTrue(site["url"].startswith("https://"))
+            self.assertRegex(site["integrity"], r"^sha256-[A-Za-z0-9+/]{43}=$")
+
+    def test_probe_results(self):
+        client = self.client()
+        headers = {"X-Check": "test-id"}
+        with patch.object(checks, "receive", return_value=True) as receive:
+            for invalid in ("204", "unverified", "response", "200", 200, None, {}):
+                response = client.post("/api/check/report", headers=headers,
+                                       json={"round": 7, "probes": [invalid] * 3})
+                self.assertEqual(response.status_code, 400)
+            receive.assert_not_called()
+            probes = ["verified", "verified", "interrupted"]
+            response = client.post("/api/check/report", headers=headers, json={"round": 7, "probes": probes})
+            self.assertEqual(response.status_code, 204)
+            receive.assert_called_once_with(checks.POLL, 7, None, probes)
 
     def test_proxy_ip_and_non_null_fingerprint_lookup(self):
         checks.record("visit", problem=1)
@@ -167,6 +193,31 @@ class ChecksTest(unittest.TestCase):
             report.assert_called_once_with({"heartbeat"}, 7, None, None)
         app.config["CHECKS"] = ""
         self.assertEqual(client.post("/api/check/next", json={}, headers=headers).status_code, 204)
+
+    def test_review_notes_and_pending_report(self):
+        self.user.update(is_admin=True, name="check_event")
+        client = self.client()
+        flags = dict.fromkeys(checks.ALERTS | checks.NOTES, False)
+        now = datetime.now()
+        row = dict(flags, user_id=3, username="Player", last_poll=now, last_seen=now, submissions=0, paused=True)
+        self.conn.execute.return_value.fetchall.return_value = [row]
+        response = client.get("/admin/checks?filter=paused")
+        self.assertIn(b"Player", response.data)
+        self.assertEqual(row["alerts"], [])
+        self.assertEqual(row["notes"], ["paused"])
+        self.assertIn(b"No matching activity", client.get("/admin/checks?filter=network").data)
+        poll = dict(kind="poll", session_id="test", created=now)
+        fetch = self.conn.execute.return_value.fetchall
+        fetch.side_effect = [[dict(poll, pending=True), dict(poll, pending=False),
+                              dict(poll, received=now, probes=["a.example verified", "b.example timeout", "c.example failed"]),
+                              dict(poll, received=now, probes=["a.example failed", "b.example timeout", "c.example interrupted"])], []]
+        self.addCleanup(setattr, fetch, "side_effect", None)
+        response = client.get("/admin/checks?uid=3")
+        self.assertIn(b"Awaiting report", response.data)
+        self.assertIn(b"No report", response.data)
+        self.assertIn(b"Resources verified 1/3", response.data)
+        self.assertIn(b"a.example verified", response.data)
+        self.assertIn(b"Network access unconfirmed", response.data)
 
     def test_admin(self):
         self.user.update(is_admin=True, name="check_event")

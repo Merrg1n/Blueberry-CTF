@@ -33,8 +33,8 @@ def check_player(action):
     if fp is not None and (not isinstance(fp, str) or not re.fullmatch('[a-f0-9]{32}', fp)):
         abort(400)
     probes = data.get('probes') if 'network' in flags else None
-    if probes is not None and (not isinstance(probes, list) or len(probes) != 3 or
-                               any(x not in ('response', 'timeout', 'failed') for x in probes)):
+    if probes is not None and (not isinstance(probes, list) or len(probes) != len(checks.PROBE_SITES) or
+                               any(x not in ('verified', 'timeout', 'failed', 'interrupted') for x in probes)):
         abort(400)
     if not checks.receive(flags, data['round'], fp, probes):
         return '', 409
