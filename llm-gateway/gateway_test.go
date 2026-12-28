@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -360,3 +361,70 @@ func TestDuplicateJSONKeysRejected(t *testing.T) {
 	}
 }
 
+func TestValidateProvidersAndHealthz(t *testing.T) {
+	for _, id := range []string{"", "DeepSeek", "local_mock", "../escape", "bad/id"} {
+		if err := validateProviders(map[string]provider{
+			id: {Base: "https://example.invalid/v1", Routes: []string{"models"}},
+		}); err == nil {
+			t.Errorf("Expected invalid provider id %q to fail validation", id)
+		}
+	}
+	if err := validateProviders(map[string]provider{
+		"deepseek-v2": {Base: "https://example.invalid/v1", Routes: []string{"models"}},
+	}); err != nil {
+		t.Fatalf("Expected valid provider id to pass, got %v", err)
+	}
+
+	g := setup(t, func(http.ResponseWriter, *http.Request) {})
+	if got := run(g, httptest.NewRequest("GET", "/healthz", nil)).Code; got != 204 {
+		t.Fatalf("Expected 204 from /healthz when audit dir writable, got %d", got)
+	}
+	g.dir = filepath.Join(g.dir, "missing")
+	if got := run(g, httptest.NewRequest("GET", "/healthz", nil)).Code; got != 503 {
+		t.Fatalf("Expected 503 from /healthz when audit dir unwritable, got %d", got)
+	}
+}
+
+func TestGracefulShutdownFinalizesAudit(t *testing.T) {
+	started := make(chan struct{})
+	g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, "data: {\"delta\":\"before-stop\"}\n\n")
+		w.(http.Flusher).Flush()
+		close(started)
+		<-r.Context().Done()
+	})
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- serve(ctx, ln, g, 100*time.Millisecond, 2*time.Second)
+	}()
+
+	req, _ := http.NewRequest("POST", "http://"+ln.Addr().String()+signed(g, 5, "deepseek", "chat/completions", 60), strings.NewReader(prompt))
+	req.Header.Set("Authorization", "Bearer "+testKey)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	bufio.NewReader(resp.Body).ReadString('\n')
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("serve returned error: %v", err)
+	}
+	resp.Body.Close()
+
+	entries, err := os.ReadDir(filepath.Join(g.dir, "5"))
+	if err != nil || len(entries) != 1 || !strings.HasSuffix(entries[0].Name(), ".jsonl.zst") {
+		t.Fatalf("Expected single finalized audit file after shutdown, got %v (err=%v)", entries, err)
+	}
+	raw := readAudit(t, g.dir, "5/*.200.*.jsonl.zst")
+	if !strings.Contains(raw, "before-stop") || !strings.Contains(raw, "duration_ms") {
+		t.Fatalf("Expected finalized audit with streamed chunk and duration_ms, got %s", raw)
+	}
+}

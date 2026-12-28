@@ -8,20 +8,26 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const maxBody = 8 << 20
 const perPlayer = 4
+
+var providerIDPattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 
 type provider struct {
 	Base   string
@@ -35,6 +41,36 @@ type gateway struct {
 	client    *http.Client
 	mu        sync.Mutex
 	active    map[string]int
+	inflight  sync.WaitGroup
+}
+
+func validateProviders(providers map[string]provider) error {
+	if len(providers) == 0 {
+		return errors.New("empty provider catalog")
+	}
+	for id, p := range providers {
+		if !providerIDPattern.MatchString(id) {
+			return fmt.Errorf("invalid provider id %q", id)
+		}
+		if !strings.HasPrefix(p.Base, "https://") || len(p.Routes) == 0 {
+			return fmt.Errorf("invalid provider configuration for %q", id)
+		}
+	}
+	return nil
+}
+
+func checkAuditDir(dir string) error {
+	f, err := os.CreateTemp(dir, ".probe-*")
+	if err != nil {
+		return err
+	}
+	name := f.Name()
+	errClose := f.Close()
+	errRemove := os.Remove(name)
+	if errClose != nil {
+		return errClose
+	}
+	return errRemove
 }
 
 func newGateway(key, dir string, catalog []byte) *gateway {
@@ -51,13 +87,8 @@ func newGateway(key, dir string, catalog []byte) *gateway {
 			Timeout:       10 * time.Minute,
 		},
 	}
-	if len(key) < 32 || json.Unmarshal(catalog, &g.providers) != nil || len(g.providers) == 0 {
+	if len(key) < 32 || json.Unmarshal(catalog, &g.providers) != nil || validateProviders(g.providers) != nil {
 		log.Fatal("Invalid gateway configuration")
-	}
-	for _, p := range g.providers {
-		if !strings.HasPrefix(p.Base, "https://") || len(p.Routes) == 0 {
-			log.Fatal("Invalid provider configuration")
-		}
 	}
 	return g
 }
@@ -109,9 +140,16 @@ func reject(w http.ResponseWriter, status int, reason string) {
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	g.inflight.Add(1)
+	defer g.inflight.Done()
+
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if r.Method == "GET" && r.URL.Path == "/healthz" {
+		if err := checkAuditDir(g.dir); err != nil {
+			reject(w, 503, "Audit storage unavailable")
+			return
+		}
 		w.WriteHeader(204)
 		return
 	}
@@ -201,15 +239,71 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	record.relay(w, resp)
 }
 
+func serve(ctx context.Context, ln net.Listener, g *gateway, drainTimeout, flushTimeout time.Duration) error {
+	reqCtx, cancelRequests := context.WithCancel(context.Background())
+	defer cancelRequests()
+
+	server := &http.Server{
+		Handler: g,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
+		WriteTimeout: 11 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- server.Serve(ln)
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+	}
+
+	drainCtx, cancelDrain := context.WithTimeout(context.Background(), drainTimeout)
+	defer cancelDrain()
+	if err := server.Shutdown(drainCtx); err != nil {
+		cancelRequests()
+		done := make(chan struct{})
+		go func() {
+			g.inflight.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(flushTimeout):
+		}
+		_ = server.Close()
+	}
+
+	if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
 func main() {
 	catalog, err := os.ReadFile("providers.json")
 	if err != nil {
 		log.Fatal("Missing provider catalog")
 	}
-	server := &http.Server{
-		Addr: ":11453", Handler: newGateway(os.Getenv("LLM_SIGNING_KEY"), "audit", catalog),
-		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
-		WriteTimeout: 11 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
+	g := newGateway(os.Getenv("LLM_SIGNING_KEY"), "audit", catalog)
+	if err := checkAuditDir(g.dir); err != nil {
+		log.Fatalf("Audit directory %q is not writable (ensure container UID 0 owns it): %v", g.dir, err)
 	}
-	log.Fatal(server.ListenAndServe())
+	ln, err := net.Listen("tcp", ":11453")
+	if err != nil {
+		log.Fatal(err)
+	}
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
+	if err := serve(sigCtx, ln, g, 20*time.Second, 5*time.Second); err != nil {
+		log.Fatal(err)
+	}
 }

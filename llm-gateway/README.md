@@ -35,8 +35,8 @@ LLM_LISTEN=127.0.0.1:11453
 ### 部署
 
 1. 在 `.env` 设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
-2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
-3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。
+2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。服务商 ID 仅可使用小写字母、数字和连字符（`[a-z0-9-]+`）。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
+3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。由于网关容器丢弃了全部 Linux capabilities（`cap_drop: [ALL]`）并以 UID 0 运行，宿主机目录需由 UID 0 拥有（例如 `sudo mkdir -m 0700 llm-audit && sudo chown 0:0 llm-audit`），否则网关启动及 `/healthz` 会检测到审计目录不可写并拒绝服务。
 4. 从项目根目录使用两个 Compose 文件构建。部署时按原项目的流程启动服务。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。LLM 功能不需要创建数据表。
 
 ```sh
@@ -44,7 +44,7 @@ docker compose -f docker-compose.yml -f compose.llm.yml config --quiet
 docker compose -f docker-compose.yml -f compose.llm.yml build web llm_gateway
 ```
 
-向网关直连端口发送 `GET /healthz`，返回 204 表示进程正常。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
+向网关直连端口发送 `GET /healthz`，返回 204 表示进程正常且审计目录可写（不可写时返回 503）。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
 
 通过赛场防火墙限制选手、靶机及主站出网，仅允许网关访问所需服务商。Compose 不会配置赛场防火墙。网关拒绝已知的服务端搜索、远程媒体地址及内置联网工具，普通函数调用和内嵌数据仍可用。赛前请核对服务商实际可用工具。新站每人默认最多 2 个靶机，已有站点按后台 Site 配置执行，排队中的实例也计数。
 
