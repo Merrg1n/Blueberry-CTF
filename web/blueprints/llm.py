@@ -1,4 +1,3 @@
-import hashlib
 import hmac
 import io
 import json
@@ -7,10 +6,11 @@ import re
 import time
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import zstandard
-from flask import Blueprint, abort, current_app, g, render_template, request, send_file
+from flask import Blueprint, abort, current_app, g, redirect, render_template, request, send_file, url_for
 
 from util.wrapper import admin_required, login_required
 
@@ -49,6 +49,49 @@ def url_key(url):
     return parts.hostname, parts.port or 443, parts.path.removesuffix("/")
 
 
+def provider_options(providers):
+    matches = {}
+    for name, provider in providers.items():
+        for url in provider.get("urls", [provider["base"]]):
+            key = url_key(url)
+            if key:
+                matches.setdefault(key, {})[name] = url.strip()
+    return {key: next(iter(entries.items())) for key, entries in matches.items() if len(entries) == 1}
+
+
+def address_path(name):
+    identity = f"address:{g.user['id']}:{g.user.get('register_time')}:{name}"
+    filename = hmac.digest(signing_key, identity.encode(), "sha256").hex()
+    return Path(current_app.instance_path) / "llm" / filename
+
+
+def save_address(name, source, first, last):
+    path = address_path(name)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temp = NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8")
+    try:
+        with temp:
+            json.dump([source, first, last], temp)
+        os.replace(temp.name, path)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
+
+
+def saved_addresses(providers, root, now, available):
+    for name, provider in providers.items():
+        try:
+            source, first, last = json.loads(address_path(name).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        url = None
+        if available and first <= now < last:
+            claim = f"{name}/{g.user['id']}.{first}.{last}"
+            signature = hmac.digest(signing_key, claim.encode(), "sha256").hex()
+            suffix = "" if "messages" in provider["routes"] else "/v1"
+            url = f"{root}/llm/{claim}-{signature}{suffix}"
+        yield dict(name=name, provider=provider, source=source, expires=datetime.fromtimestamp(last), url=url)
+
+
 @bp.after_request
 def no_cache(response):
     response.headers["Cache-Control"] = "private, no-store"
@@ -75,23 +118,36 @@ def access():
     gateway = parse_url(root)
     if not gateway or gateway.path:
         abort(503)
-    page = dict(nav="llm", available=available, expires=datetime.fromtimestamp(last), plain_http=gateway.scheme == "http")
+    providers = load_providers()
+    options = provider_options(providers)
+    status = 200
+    error = None
     if request.method == "POST":
         if not available or request.form.get("ack") != "yes":
             abort(403)
+        status = 400
         address = url_key(request.form.get("api_url", ""))
         if not address:
-            return render_template("llm/access.html", **page, error="请填写完整的 HTTPS Base URL，不要包含账号、参数或片段。"), 400
-        matches = [(name, provider) for name, provider in load_providers().items()
-                   if any(url_key(url) == address for url in provider.get("urls", [provider["base"]]))]
-        if len(matches) != 1:
-            return render_template("llm/access.html", **page, error="该地址未通过白名单校验，请核对域名、端口和路径，或联系主办方。"), 400
-        name, provider = matches[0]
-        claim = f"{name}/{g.user['id']}.{first}.{last}"
-        signature = hmac.new(signing_key, claim.encode(), hashlib.sha256).hexdigest()
-        suffix = "" if "messages" in provider["routes"] else "/v1"
-        page.update(name=name, provider=provider, url=f"{root}/llm/{claim}-{signature}{suffix}")
-    return render_template("llm/access.html", **page)
+            error = "请填写完整的 HTTPS Base URL，不要包含账号、参数或片段。"
+        elif address not in options:
+            error = "该地址未通过白名单校验，请核对域名、端口和路径，或联系主办方。"
+        else:
+            name, source = options[address]
+            try:
+                save_address(name, source, first, last)
+            except OSError:
+                current_app.logger.exception("Could not save LLM address")
+                status, error = 503, "个人地址保存失败，请稍后重试或联系主办方。"
+            else:
+                return redirect(url_for("llm.access", _anchor=f"address-{name}"), code=303)
+    try:
+        addresses = list(saved_addresses(providers, root, now, available))
+    except (OSError, ValueError):
+        current_app.logger.exception("Could not load LLM addresses")
+        addresses = []
+        status, error = 503, "个人地址暂时无法读取，请稍后重试或联系主办方。"
+    return render_template("llm/access.html", nav="llm", available=available, plain_http=gateway.scheme == "http",
+                           addresses=addresses, providers=providers, options=options.values(), error=error), status
 
 
 @bp.get("/admin/llm")
