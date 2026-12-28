@@ -38,15 +38,25 @@ LLM_LISTEN=127.0.0.1:11453
 
 ### 部署
 
-1. 在 `.env` 设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
+1. 在 `.env` 分别设置 `LLM_SIGNING_KEY`、`LLM_AUDIT_PASSWORD` 和 `LLM_AUDIT_READER_PASSWORD`。每个值独立运行一次 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成这三个值。不要覆盖已有的 `.env`。
 2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
 3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。
-4. 从项目根目录使用两个 Compose 文件构建。部署时按原项目的流程启动服务。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。LLM 功能不需要创建数据表。
+4. 从项目根目录校验配置并构建。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。
 
 ```sh
 docker compose -f docker-compose.yml -f compose.llm.yml config --quiet
 docker compose -f docker-compose.yml -f compose.llm.yml build web llm_gateway
 ```
+
+首次启用审计时，请先获得数据库变更授权。确认目标是正在运行的 Blueberry PostgreSQL 18 实例，将与 `.env` 一致的两个审计密码导出为当前 shell 环境变量，再从项目根目录执行一次 [初始化脚本](../deploy/llm-audit.sql)。脚本在同一事务内创建 `audit` schema、四张表、网关写入账号和后台只读账号。服务启动不会自动运行此脚本。
+
+```sh
+docker compose -f docker-compose.yml -f compose.llm.yml exec -T \
+  -e LLM_AUDIT_PASSWORD -e LLM_AUDIT_READER_PASSWORD \
+  db psql -X -U postgres -d blueberry < deploy/llm-audit.sql
+```
+
+完成初始化后按项目流程使用两个 Compose 文件启动服务。网关通过内部网络 `llm_db` 访问 `db`，使用 `blueberry_audit` 账号，连接池上限 8。Web 的审计查询使用 `blueberry_audit_reader` 账号，每个进程上限 2 个连接。独立部署时网关通过 `PGHOST`、`PGDATABASE`、`PGUSER` 和 `PGPASSWORD` 指定连接，Web 通过 `LLM_AUDIT_HOST` 指定数据库主机，默认是 `db`。
 
 向网关直连端口发送 `GET /healthz`，返回 204 表示进程正常。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
 
@@ -77,7 +87,11 @@ Web 在 `web/instance/llm/` 按账号和服务商保存匹配到的白名单地�
 
 ## 审计
 
-管理员在 **Manage → LLM Audit** 中按选手和厂商筛选，点击时间查看请求和回复，也可下载完整的 Zstandard 压缩 JSON Lines 记录。首行保存接口和请求体，其后保存上游响应或按顺序记录的 SSE 数据及事件行，末行包含耗时。文件名记录时间、服务商、HTTP 状态和是否正常结束。流式预览只拼接可识别的文本和工具输出，完整事件以下载记录为准。用 `zstd -dc 文件名.jsonl.zst` 解压查看。
+管理员在 **Manage → LLM Audit** 中按选手和服务商筛选。默认按同一选手的首条非配置消息归组，点击时间可查看共享历史、分叉、工具调用和回复。分支页列出每条路径末端的最近一次请求，切换到「本对话全部请求」可逐次检查重试和中间状态。分组依据消息内容，相同的开场白可能归入同一组。只有配置的请求单独列出。
+
+网关在转发前提交请求审计，传输期间不占用数据库连接。PostgreSQL 的 `audit.messages` 和 `audit.metadata` 按选手与内容哈希去重，使用 Zstd 压缩。行内 system 和 developer 消息保留原始位置，工具定义独立存放。每条普通消息与父节点共同确定 `audit.nodes` 中的节点，每次调用在 `audit.requests` 中保留独立记录。新增后缀超过 128 条且新消息正文少于一半时，按顺序保存未建树部分的消息哈希，限制大范围改写造成的写入。单次最多新增 4096 个节点，超出部分也按顺序引用。超过 32768 条的输入数组随配置整体压缩。
+
+响应保存在 `llm-audit/<选手 ID>/<请求 ID>.jsonl.zst`，时间、服务商、HTTP 状态和耗时在数据库中。完整下载由后台拼接还原后的请求和响应文件。用 `zstd -dc 文件名.jsonl.zst` 解压，首行包含接口和脱敏请求，之后是上游响应或按顺序保存的 SSE 事件，末行包含耗时。备份和清理时需要同时处理数据库和响应目录。
 
 不记录鉴权头、Cookie 或个人 URL。正文中的本次密钥和常见密钥字段会脱敏，无法保证识别附件或编码文本中的其他秘密。审计包含敏感对话，赛前需向选手说明用途、访问范围和保留期限。文件不会自动删除。请监控剩余磁盘，按比赛约定执行清理。无法开始记录时网关返回 503，传输中途发生存储故障或进程异常退出可能留下未完成的记录。
 
@@ -85,6 +99,6 @@ Web 在 `web/instance/llm/` 按账号和服务商保存匹配到的白名单地�
 
 在 `llm-gateway/` 下使用 Go 1.26 执行 `go test -race ./...`。自动测试使用本地模拟上游，不需要服务商密钥。
 
-Web 测试在项目根目录执行 `python3 tests/test_llm.py -v`，使用 Web 镜像中的 Python 依赖和模拟数据库。设置 `TEST_GATEWAY` 为网关可执行文件的绝对路径，`SSL_CERT_FILE` 和 `TEST_TLS_KEY` 分别指向用于本地回环测试的证书和私钥，即可在独立测试容器中运行端到端用例。证书须包含 `127.0.0.1`，测试使用端口 11453。
+Web 测试在项目根目录执行 `python3 tests/test_llm.py -v`，使用 Web 镜像中的 Python 依赖和模拟业务数据库。端到端用例会写入审计表，仅在全新的隔离测试库运行。先在测试库 `blueberry` 执行上述审计脚本，设置 `PGHOST=127.0.0.1`、`PGDATABASE=blueberry`、`PGUSER=blueberry_audit`、`PGPASSWORD`、`LLM_AUDIT_HOST=127.0.0.1` 和 `LLM_AUDIT_READER_PASSWORD`。设置 `TEST_GATEWAY` 为网关可执行文件的绝对路径，`SSL_CERT_FILE` 和 `TEST_TLS_KEY` 分别指向用于本地回环测试的证书和私钥。证书须包含 `127.0.0.1`，测试使用端口 11453。
 
 可选的真实联调仅在 Linux 测试机上运行。先在 `llm-gateway/` 执行 `CGO_ENABLED=0 go test -c -o gateway.test .`，再从项目根目录执行 `bash tests/deepseek.sh`。在隐藏提示中输入临时 Key。默认测试 `deepseek-flash`，可用环境变量 `DEEPSEEK_TEST_MODEL` 指定其他模型 ID。测试先查询模型列表，找不到指定 ID 时会列出可用 ID 并停止。匹配成功后请求两次 DeepSeek Chat Completions，分别验证普通和流式响应，每次最多输出 12 个 token。测试审计写入内存临时目录，结束时自动清理。联调结束后请撤销临时 Key。

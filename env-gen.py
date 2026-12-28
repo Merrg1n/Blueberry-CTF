@@ -12,6 +12,8 @@ def generate() -> str:
         f"POSTGRES_PASSWORD={secrets.token_urlsafe(16)}\n"
         f"SECRET_KEY={secrets.token_urlsafe(16)}\n"
         f"LLM_SIGNING_KEY={secrets.token_hex(32)}\n"
+        f"LLM_AUDIT_PASSWORD={secrets.token_hex(32)}\n"
+        f"LLM_AUDIT_READER_PASSWORD={secrets.token_hex(32)}\n"
         f"FLAG_GEN_KEY={secrets.token_hex(8)}\n"
         f"INIT_ADMIN_USER=admin\n"
         f"INIT_ADMIN_PASSWORD={secrets.token_urlsafe(10)}\n"

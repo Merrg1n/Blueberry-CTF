@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -26,12 +27,15 @@ directory = Path(work.name)
 audit = directory / "audit"
 audit.mkdir()
 providers = directory / "providers.json"
+os.environ.setdefault("LLM_AUDIT_READER_PASSWORD", "test-reader")
 os.environ.update(SECRET_KEY=secrets.token_hex(), LLM_SIGNING_KEY=secrets.token_hex(),
                   LLM_PUBLIC_URL="https://llm.example.invalid", LLM_AUDIT_DIR=str(audit),
                   LLM_PROVIDERS=str(providers))
 database = MagicMock()
 sys.modules["util.db"] = database
 from app import app
+from util import llm_audit
+unittest.addModuleCleanup(llm_audit.pool.close)
 
 connection = database.db_pool.connection.return_value.__enter__.return_value
 app.config.update(TESTING=True, SITE_NAME="Test", USE_GRAVATAR="yes", PLAYER_MAX_CONTAINER_NUM=2)
@@ -44,7 +48,7 @@ class Provider(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers["Content-Length"]))
-        if self.path != "/v1/chat/completions" or self.headers.get("Authorization") != "Bearer " + key:
+        if self.path not in ("/v1/chat/completions", "/v1/responses", "/v1/messages") or self.headers.get("Authorization") != "Bearer " + key:
             self.send_error(400)
             return
         self.send_response(200)
@@ -234,8 +238,9 @@ class WebTests(unittest.TestCase):
             self.assertTrue(any("'pending', 'running'" in sql for sql in queries))
             self.assertEqual(any("INSERT INTO instance" in sql for sql in queries), size < 2)
 
-    @unittest.skipUnless(os.environ.get("TEST_GATEWAY"), "Requires gateway binary and test certificate")
-    def test_signed_url_to_admin_replay(self):
+    def start_gateway(self):
+        if not os.environ.get("TEST_GATEWAY"):
+            self.skipTest("Requires gateway, test certificate and isolated PostgreSQL database")
         app.config["LLM_PUBLIC_URL"] = "http://127.0.0.1:11453"
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         self.addCleanup(upstream.server_close)
@@ -247,37 +252,43 @@ class WebTests(unittest.TestCase):
         target = f"https://127.0.0.1:{upstream.server_port}/v1"
         client_url = "https://client.example.invalid/v1"
         providers.write_text(json.dumps({
-            "local-mock": {"name": "Mock", "base": target, "urls": [client_url], "routes": ["chat/completions"]}
+            "local-mock": {"name": "Mock", "base": target, "urls": [client_url], "routes": ["chat/completions", "responses", "messages"]}
         }))
-        with subprocess.Popen([os.environ["TEST_GATEWAY"]], cwd=directory) as gateway:
+        gateway = subprocess.Popen([os.environ["TEST_GATEWAY"]], cwd=directory)
+        self.addCleanup(gateway.wait, 5)
+        self.addCleanup(gateway.terminate)
+        for _ in range(100):
             try:
-                for _ in range(100):
-                    try:
-                        with urlopen("http://127.0.0.1:11453/healthz", timeout=1) as resp:
-                            self.assertEqual(resp.status, 204)
-                        break
-                    except OSError:
-                        time.sleep(0.03)
-                else:
-                    self.fail("Gateway failed to start")
-                self.assertEqual(self.add_url(target).status_code, 400)
-                page = self.add_url(client_url)
-                self.assertEqual(page.status_code, 200)
-                page = self.client.get("/user/llm")
-                self.assertNotIn(target, page.text)
-                url = re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1]
-                self.assertTrue(url.startswith("http://127.0.0.1:11453/llm/local-mock/17."))
-                body = {"model": "demo", "stream": True,
-                        "messages": [{"role": "user", "content": "<script>unsafe()</script> 中文 " + key},
-                                     {"role": "tool", "content": "tool result"}]}
-                req = Request(url + "/chat/completions", data=json.dumps(body).encode(),
-                              headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
-                with urlopen(req, timeout=5) as response:
-                    self.assertIn(key, response.read().decode())
-            finally:
-                gateway.terminate()
+                with urlopen("http://127.0.0.1:11453/healthz", timeout=1) as resp:
+                    self.assertEqual(resp.status, 204)
+                    break
+            except OSError:
+                time.sleep(0.03)
+        else:
+            self.fail("Gateway failed to start")
+        self.assertEqual(self.add_url(target).status_code, 400)
+        page = self.add_url(client_url)
+        self.assertEqual(page.status_code, 200)
+        page = self.client.get("/user/llm")
+        self.assertNotIn(target, page.text)
+        url = re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1] + "/v1"
+        self.assertTrue(url.startswith(f"http://127.0.0.1:11453/llm/local-mock/{self.player['id']}."))
+        return url
+
+    def send(self, url, body, route="chat/completions"):
+        req = Request(url + "/" + route, data=json.dumps(body).encode(),
+                      headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
+        with urlopen(req, timeout=10) as response:
+            self.assertIn(key, response.read().decode())
+
+    def test_signed_url_to_admin_replay(self):
+        url = self.start_gateway()
+        body = {"model": "demo", "stream": True,
+                "messages": [{"role": "user", "content": "<script>unsafe()</script> 中文 " + key},
+                             {"role": "tool", "content": "tool result"}]}
+        self.send(url, body)
         name, = (audit / "17").glob("*.jsonl.zst")
-        detail = "/admin/llm/17/" + name.name
+        detail = "/admin/llm/17/" + name.name.removesuffix(".jsonl.zst")
         self.assertEqual(self.client.get(detail).status_code, 403)
         self.assertEqual(self.client.get(detail + "?download=1").status_code, 403)
         self.player["is_admin"] = True
@@ -296,6 +307,130 @@ class WebTests(unittest.TestCase):
         self.assertNotIn(key, raw)
         self.assertNotIn(urlsplit(url).path, raw)
         self.assertEqual(self.client.get("/admin/llm/17/nope").status_code, 404)
+
+    def test_concurrent_branches(self):
+        uid = secrets.randbelow(1000000000) + 1000
+        self.player.update(id=uid, is_admin=True)
+        url = self.start_gateway()
+        root_msg = {"role": "user", "content": "shared"}
+        tool = {"type": "function", "function": {"name": "check"}}
+        base = {"model": "demo", "messages": [root_msg], "tools": [tool]}
+        self.send(url, base)
+        docs = []
+        for i in range(4):
+            branch = str(i % 2)
+            messages = [{"role": "system", "content": str(i)}, root_msg,
+                        {"role": "assistant", "tool_calls": [{"id": branch, "function": {"name": "check"}}]},
+                        {"role": "developer", "content": "time " + str(i)},
+                        {"role": "tool", "tool_call_id": branch, "content": "result"}]
+            docs.append(dict(base, messages=messages, temperature=i/10, system=str(i),
+                             tools=[tool] if i < 2 else []))
+        with ThreadPoolExecutor(4) as executor:
+            list(executor.map(lambda doc: self.send(url, doc), docs))
+        self.send(url, docs[0])
+        with llm_audit.pool.connection() as conn:
+            counts = conn.execute("""
+                SELECT (SELECT count(*) FROM audit.nodes WHERE uid = %s) AS nodes,
+                       (SELECT count(*) FROM audit.messages WHERE uid = %s) AS messages
+            """, [uid, uid]).fetchone()
+            self.assertEqual(counts, {"nodes": 5, "messages": 5})
+            rows = conn.execute("SELECT id FROM audit.requests WHERE uid = %s", [uid]).fetchall()
+            records = [llm_audit.get_record(conn, uid, row["id"]) for row in rows]
+            self.assertCountEqual([llm_audit.restore(conn, r) for r in records], [base, *docs, docs[0]])
+            branches, _ = llm_audit.related(conn, records[0], 1, True)
+            self.assertEqual(sorted(row["attempts"] for row in branches), [2, 3])
+            self.assertTrue(all(r["state"] == "complete" and r["status"] == 200 for r in records))
+        conversations, _ = llm_audit.list_records(uid, "", 1, True)
+        self.assertEqual([row["attempts"] for row in conversations], [6])
+        detail = f"/admin/llm/{uid}/{conversations[0]['id']}"
+        self.assertEqual(self.client.get(detail.replace(f"/{uid}/", "/1/")).status_code, 404)
+        rendered = self.client.get(detail).text
+        self.assertIn("tool_call_id", rendered)
+        self.assertIn("此处有分支", rendered)
+        for row in rows:
+            self.assertIn(row["id"], self.client.get(detail + "?view=requests").text)
+        self.player["id"] += 1
+        self.send(self.add_url_for_mock(), base)
+        with llm_audit.pool.connection() as conn:
+            count = conn.execute("SELECT count(*) AS n FROM audit.nodes WHERE uid = %s", [uid + 1]).fetchone()
+            self.assertEqual(count["n"], 1)
+
+    def add_url_for_mock(self):
+        page = self.add_url("https://client.example.invalid/v1")
+        return re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1] + "/v1"
+
+    def test_rewritten_history_and_inputs(self):
+        uid = secrets.randbelow(1000000000) + 1000
+        self.player.update(id=uid, is_admin=True)
+        url = self.start_gateway()
+        messages = [{"role": "user", "content": str(i)} for i in range(200)]
+        rewritten = [*messages[:20], {"role": "assistant", "content": "rewrite"}, *messages[21:]]
+        docs = [
+            {"model": "demo", "messages": messages},
+            {"model": "demo", "messages": rewritten},
+            {"model": "demo", "messages": [messages[0], *messages[150:]]},
+            {"model": "demo", "messages": [{"role": "system", "content": "common"}]},
+            {"model": "demo", "messages": [{"role": "system", "content": "common"}]},
+            {"model": "demo", "input": "scalar", "instructions": "instruction", "tools": None},
+            {"model": "demo", "input": [{"type": "function_call", "call_id": "c1", "arguments": "{}"},
+                                        {"type": "function_call_output", "call_id": "c1", "output": "done"}]},
+            {"model": "demo", "system": "anthropic", "messages": [
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c2", "content": "done"}]}]},
+            {"model": "demo", "messages": [*rewritten, {"role": "user", "content": "continue"}]},
+        ]
+        for doc in docs:
+            self.send(url, doc, "responses" if "input" in doc else "messages")
+        with llm_audit.pool.connection() as conn:
+            rows = conn.execute("SELECT id FROM audit.requests WHERE uid = %s ORDER BY started_at", [uid]).fetchall()
+            records = [llm_audit.get_record(conn, uid, row["id"]) for row in rows]
+            self.assertEqual([llm_audit.restore(conn, r) for r in records], docs)
+            self.assertEqual(len(records[1]["tail"]), 180)
+            self.assertNotEqual(records[3]["root"], records[4]["root"])
+            count = conn.execute("SELECT count(*) AS n FROM audit.nodes WHERE uid = %s", [uid]).fetchone()
+            self.assertEqual(count["n"], 254)
+            branches, _ = llm_audit.related(conn, records[0], 1, True)
+            self.assertEqual(len(branches), 3)
+            self.assertIn(records[-1]["id"], {row["id"] for row in branches})
+
+    def test_interleaved_agents(self):
+        uid = secrets.randbelow(1000000000) + 1000
+        self.player.update(id=uid, is_admin=True)
+        url = self.start_gateway()
+        rounds = 30
+
+        def agent(branch):
+            history = [{"role": "user", "content": "task"}]
+            for turn in range(rounds):
+                call_id = f"{branch}-{turn}"
+                history.extend([
+                    {"role": "assistant", "tool_calls": [{"id": call_id, "function": {"name": "read"}}]},
+                    {"role": "tool", "tool_call_id": call_id, "content": "output " + str(turn)},
+                ])
+                doc = {"model": "demo", "messages": [{"role": "system", "content": call_id}, *history],
+                       "tools": [{"type": "function", "function": {"name": "read", "description": str(turn % 2)}}]}
+                self.send(url, doc)
+            return doc
+
+        with ThreadPoolExecutor(2) as executor:
+            expected = list(executor.map(agent, ("left", "right")))
+        conversations, more = llm_audit.list_records(uid, "", 1, True)
+        self.assertFalse(more)
+        self.assertEqual([row["attempts"] for row in conversations], [2 * rounds])
+        rows, more = llm_audit.list_records(uid, "local-mock", 1, False)
+        self.assertTrue(more)
+        rest, more = llm_audit.list_records(uid, "local-mock", 2, False)
+        self.assertFalse(more)
+        self.assertEqual(len({row["id"] for row in rows + rest}), rounds * 2)
+        with llm_audit.pool.connection() as conn:
+            record = llm_audit.get_record(conn, uid, conversations[0]["id"])
+            branches, _ = llm_audit.related(conn, record, 1, True)
+            self.assertEqual(len(branches), 2)
+            tips = [llm_audit.get_record(conn, uid, row["id"]) for row in branches]
+            self.assertCountEqual([llm_audit.restore(conn, tip) for tip in tips], expected)
+            nodes = conn.execute("SELECT count(*) AS n FROM audit.nodes WHERE uid = %s", [uid]).fetchone()
+            self.assertEqual(nodes["n"], 1 + 4 * rounds)
+            configs = conn.execute("SELECT count(DISTINCT tools) AS n FROM audit.requests WHERE uid = %s", [uid]).fetchone()
+            self.assertEqual(configs["n"], 2)
 
 
 if __name__ == "__main__":

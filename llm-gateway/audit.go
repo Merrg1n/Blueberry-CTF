@@ -3,8 +3,9 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -12,20 +13,31 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
 
+type auditStore interface {
+	insert(context.Context, *audit, any) error
+	finish(context.Context, *audit, int64) error
+}
+
 type audit struct {
-	file    *os.File
-	z       *zstd.Encoder
-	enc     *json.Encoder
-	secrets *strings.Replacer
-	started time.Time
-	status  int
-	state   string
+	store    auditStore
+	uid      int64
+	id       string
+	provider string
+	endpoint string
+	file     *os.File
+	z        *zstd.Encoder
+	enc      *json.Encoder
+	secrets  *strings.Replacer
+	started  time.Time
+	status   int
+	state    string
 }
 
 var keyPattern = regexp.MustCompile("sk-[A-Za-z0-9_-]{16,}")
@@ -83,32 +95,35 @@ func redactor(values ...string) *strings.Replacer {
 	return strings.NewReplacer(pairs...)
 }
 
-func startAudit(root, uid, name, route string, body []byte, keys apiKeys, ticket string) (*audit, error) {
-	dir := filepath.Join(root, uid)
+func (g *gateway) startAudit(ctx context.Context, uid int64, name, route string, body []byte, keys apiKeys, ticket string) (*audit, error) {
+	dir := filepath.Join(g.dir, strconv.FormatInt(uid, 10))
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
 	now := time.Now()
-	f, err := os.CreateTemp(dir, fmt.Sprintf("%d_%s_*", now.UnixMilli(), name))
+	id := rand.Text()
+	f, err := os.OpenFile(filepath.Join(dir, id+".jsonl.zst"), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return nil, err
 	}
 	z, err := zstd.NewWriter(f, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
 	if err != nil {
 		f.Close()
+		os.Remove(f.Name())
 		return nil, err
 	}
-	a := &audit{file: f, z: z, enc: json.NewEncoder(z), started: now, status: 502, state: "incomplete",
+	a := &audit{store: g.store, uid: uid, id: id, provider: name, endpoint: route,
+		file: f, z: z, enc: json.NewEncoder(z), started: now, status: 502, state: "incomplete",
 		secrets: redactor(ticket, keys.bearer, keys.apiKey)}
-	if err := a.enc.Encode(map[string]any{"endpoint": route, "request": a.payload(body)}); err == nil {
-		err = z.Flush()
-		if err == nil {
-			return a, nil
-		}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := a.store.insert(ctx, a, a.payload(body)); err != nil {
+		z.Close()
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
 	}
-	z.Close()
-	f.Close()
-	return nil, fmt.Errorf("audit write failed")
+	return a, nil
 }
 
 func (a *audit) close() {
@@ -116,9 +131,14 @@ func (a *audit) close() {
 	e1 := a.enc.Encode(map[string]any{"duration_ms": elapsed})
 	e2 := a.z.Close()
 	e3 := a.file.Close()
-	name := a.file.Name()
-	if e1 != nil || e2 != nil || e3 != nil || os.Rename(name, fmt.Sprintf("%s.%d.%s.jsonl.zst", name, a.status, a.state)) != nil {
+	if e1 != nil || e2 != nil || e3 != nil {
+		a.state = "audit_error"
 		log.Print("Audit finalization failed")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if a.store.finish(ctx, a, elapsed) != nil {
+		log.Print("Audit status update failed for ", a.id)
 	}
 }
 

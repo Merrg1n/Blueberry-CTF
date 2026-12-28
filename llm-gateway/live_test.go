@@ -20,7 +20,7 @@ func TestDeepSeekLive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := newGateway(strings.Repeat("x", 32), t.TempDir(), catalog)
+	g := newGateway(strings.Repeat("x", 32), t.TempDir(), catalog, &testStore{})
 	if g.providers["deepseek"].Base != "https://api.deepseek.com/v1" {
 		t.Fatal("Unexpected DeepSeek base URL")
 	}
@@ -46,7 +46,7 @@ func checkDeepSeek(t *testing.T, g *gateway, key string) {
 		if resp.Code != http.StatusOK {
 			t.Fatalf("%s returned HTTP %d", route, resp.Code)
 		}
-		raw := readAudit(t, g.dir, strconv.Itoa(uid)+"/*.200.complete.jsonl.zst")
+		raw := readAudit(t, g.dir, strconv.Itoa(uid)+"/*.jsonl.zst")
 		if strings.Contains(raw, key) {
 			t.Fatal("Credential found in audit")
 		}

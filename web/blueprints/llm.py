@@ -10,15 +10,15 @@ from tempfile import NamedTemporaryFile
 from urllib.parse import urlsplit
 
 import zstandard
-from flask import Blueprint, abort, current_app, g, redirect, render_template, request, send_file, url_for
+from flask import Blueprint, Response, abort, current_app, g, redirect, render_template, request, url_for
 
+from util import llm_audit
 from util.wrapper import admin_required, login_required
 
 bp = Blueprint("llm", __name__)
 providers_path = Path(os.environ.get("LLM_PROVIDERS", "/providers.json"))
 audit_dir = Path(os.environ.get("LLM_AUDIT_DIR", "/audit"))
 signing_key = os.environ["LLM_SIGNING_KEY"].encode()
-record_name = re.compile(r"(\d{13})_([a-z0-9-]+)_\d+\.(\d{3})\.([a-z_]+)\.jsonl\.zst")
 
 if len(signing_key) < 32:
     raise ValueError("LLM_SIGNING_KEY must be at least 32 bytes")
@@ -155,53 +155,56 @@ def access():
 def records():
     uid = request.args.get("uid", type=int)
     provider = request.args.get("provider", "")
-    page = max(request.args.get("page", 1, type=int), 1)
-    rows = []
-    for folder in audit_dir.iterdir():
-        if not folder.name.isdecimal() or not folder.is_dir() or (uid is not None and int(folder.name) != uid):
-            continue
-        for name in os.listdir(folder):
-            match = record_name.fullmatch(name)
-            if not match or (provider and provider != match[2]):
-                continue
-            rows.append((name, folder.name, match[2], match[3], match[4]))
-    rows.sort(reverse=True)
-    visible = rows[(page - 1) * 50:page * 50]
-    return render_template("admin/llm.html", providers=load_providers(), rows=visible, uid=uid, provider=provider,
-                           total=len(rows), page=page, timestamp=timestamp)
+    page = page_number()
+    grouped = request.args.get("view") != "requests"
+    rows, more = llm_audit.list_records(uid, provider, page, grouped)
+    return render_template("admin/llm.html", providers=load_providers(), rows=rows, uid=uid, provider=provider,
+                           grouped=grouped, more=more, page=page, timestamp=timestamp)
 
 
-def timestamp(name):
-    return datetime.fromtimestamp(int(name[:13]) / 1000).strftime("%m-%d %H:%M:%S.%f")[:-3]
+def page_number():
+    return min(max(request.args.get("page", 1, type=int), 1), 1000000)
+
+
+def timestamp(stamp):
+    return stamp.astimezone().strftime("%m-%d %H:%M:%S.%f")[:-3]
 
 
 def pretty(value):
     return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, indent=2)
 
 
-def conversation(body):
+def conversation(body, endpoint):
     if not isinstance(body, dict):
         return
     for field in ("system", "instructions"):
         if body.get(field):
-            yield "system", pretty(body[field])
-    messages = body.get("messages", body.get("input", []))
+            yield field, pretty(body[field]), True, None
+    messages = body.get("input" if endpoint == "responses" else "messages")
     if isinstance(messages, str):
-        yield "user", messages
+        yield "user", messages, False, 0
     elif isinstance(messages, list):
-        for msg in messages:
-            if isinstance(msg, dict):
-                role = msg.get("role") or msg.get("type", "input")
-                yield role, pretty(msg["content"] if set(msg) == {"role", "content"} else msg)
-            else:
-                yield "input", pretty(msg)
+        for index, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                yield "input", pretty(msg), False, index
+                continue
+            role = msg.get("role") or msg.get("type", "input")
+            content = msg.get("content")
+            tool = role in ("tool", "function", "function_call", "function_call_output", "system", "developer")
+            if isinstance(content, list):
+                tool = tool or any(isinstance(part, dict) and part.get("type") in ("tool_use", "tool_result")
+                                   for part in content)
+            yield role, pretty(content if set(msg) == {"role", "content"} else msg), tool or "tool_calls" in msg, index
 
 
 def deltas(event):
     if not isinstance(event, dict):
         return
-    for choice in event.get("choices") or []:
-        delta = choice.get("delta") or {}
+    choices = event.get("choices")
+    for choice in choices if isinstance(choices, list) else []:
+        if not isinstance(choice, dict) or not isinstance(choice.get("delta"), dict):
+            continue
+        delta = choice["delta"]
         for key in ("reasoning_content", "content", "tool_calls"):
             if delta.get(key):
                 yield pretty(delta[key])
@@ -214,31 +217,61 @@ def deltas(event):
                 yield pretty(delta[key])
 
 
+def preview(path):
+    parts = []
+    remaining = 16 << 20
+    with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as stream:
+        for line in io.TextIOWrapper(stream, encoding="utf-8"):
+            remaining -= len(line)
+            if remaining < 0:
+                parts.append("\n预览已截断，完整响应见下载记录。")
+                break
+            item = json.loads(line)
+            if "response" in item:
+                parts.append(pretty(item["response"]))
+            elif "data" in item:
+                parts.extend(deltas(item["data"]))
+    return "".join(parts)
+
+
+def download(path, head):
+    def frames():
+        yield zstandard.ZstdCompressor(level=1).compress((json.dumps(head, ensure_ascii=False) + "\n").encode())
+        with path.open("rb") as source:
+            while chunk := source.read(65536):
+                yield chunk
+
+    return Response(frames(), mimetype="application/zstd",
+                    headers={"Content-Disposition": f'attachment; filename="{path.name}"'})
+
+
 @bp.get("/admin/llm/<int:uid>/<name>")
 @admin_required
 def detail(uid, name):
-    match = record_name.fullmatch(name)
-    if not match:
+    if not re.fullmatch(r"[A-Z2-7]{26}", name):
         abort(404)
-    path = audit_dir / str(uid) / name
-    if not path.is_file():
-        abort(404)
+    page = page_number()
+    branches = request.args.get("view") != "requests"
+    with llm_audit.pool.connection() as conn:
+        record = llm_audit.get_record(conn, uid, name)
+        if not record:
+            abort(404)
+        forks = set()
+        body = llm_audit.restore(conn, record, forks if "download" not in request.args else None)
+        if "download" not in request.args:
+            rows, more = llm_audit.related(conn, record, page, branches)
+    path = audit_dir / str(uid) / f"{name}.jsonl.zst"
+    available = record["duration_ms"] is not None and path.is_file()
     if "download" in request.args:
-        return send_file(path, as_attachment=True, mimetype="application/zstd")
-    with path.open("rb") as source, zstandard.ZstdDecompressor().stream_reader(source) as stream:
-        lines = io.TextIOWrapper(stream, encoding="utf-8")
-        head = json.loads(next(lines))
-        messages = list(conversation(head["request"]))
-        reply = []
-        duration = None
-        for line in lines:
-            item = json.loads(line)
-            if "response" in item:
-                reply.append(pretty(item["response"]))
-            elif "data" in item:
-                reply.extend(deltas(item["data"]))
-            elif "duration_ms" in item:
-                duration = item["duration_ms"]
-    return render_template("admin/llm_detail.html", uid=uid, name=name, stamp=timestamp(name), provider=match[2],
-                           status=match[3], state=match[4], head=head, messages=messages,
-                           reply="".join(reply), duration=duration, pretty=pretty)
+        if not available:
+            abort(404)
+        return download(path, {"endpoint": record["endpoint"], "request": body})
+    reply = ""
+    if available:
+        try:
+            reply = preview(path)
+        except (OSError, zstandard.ZstdError, UnicodeError, ValueError):
+            reply = "响应文件读取失败"
+    return render_template("admin/llm_detail.html", record=record, rows=rows, page=page, more=more, branches=branches,
+                           timestamp=timestamp, available=available, body=body, messages=conversation(body, record["endpoint"]),
+                           reply=reply, pretty=pretty, forks=forks)

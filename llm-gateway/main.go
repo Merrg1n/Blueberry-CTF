@@ -18,6 +18,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const maxBody = 8 << 20
@@ -32,14 +34,15 @@ type gateway struct {
 	key       []byte
 	providers map[string]provider
 	dir       string
+	store     auditStore
 	client    *http.Client
 	mu        sync.Mutex
-	active    map[string]int
+	active    map[int64]int
 }
 
-func newGateway(key, dir string, catalog []byte) *gateway {
+func newGateway(key, dir string, catalog []byte, store auditStore) *gateway {
 	g := &gateway{
-		key: []byte(key), dir: dir, active: make(map[string]int),
+		key: []byte(key), dir: dir, store: store, active: make(map[int64]int),
 		client: &http.Client{
 			Transport: &http.Transport{
 				DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
@@ -62,28 +65,28 @@ func newGateway(key, dir string, catalog []byte) *gateway {
 	return g
 }
 
-func (g *gateway) player(provider, ticket string) (string, int64) {
+func (g *gateway) player(provider, ticket string) (int64, int64) {
 	unsigned, signature, ok := strings.Cut(ticket, "-")
 	mac := hmac.New(sha256.New, g.key)
 	mac.Write([]byte(provider + "/" + unsigned))
 	if !ok || !hmac.Equal([]byte(signature), []byte(hex.EncodeToString(mac.Sum(nil)))) {
-		return "", 0
+		return 0, 0
 	}
 	fields := strings.Split(unsigned, ".")
 	if len(fields) != 3 {
-		return "", 0
+		return 0, 0
 	}
 	uid, err := strconv.ParseUint(fields[0], 10, 32)
 	start, err1 := strconv.ParseInt(fields[1], 10, 64)
 	end, err2 := strconv.ParseInt(fields[2], 10, 64)
 	now := time.Now().Unix()
 	if err != nil || err1 != nil || err2 != nil || uid == 0 || now < start || now >= end {
-		return "", 0
+		return 0, 0
 	}
-	return strconv.FormatUint(uid, 10), end
+	return int64(uid), end
 }
 
-func (g *gateway) acquire(uid string) bool {
+func (g *gateway) acquire(uid int64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.active[uid] >= perPlayer {
@@ -93,7 +96,7 @@ func (g *gateway) acquire(uid string) bool {
 	return true
 }
 
-func (g *gateway) release(uid string) {
+func (g *gateway) release(uid int64) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.active[uid]--
@@ -131,7 +134,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	uid, end := g.player(name, ticket)
-	if uid == "" {
+	if uid == 0 {
 		reject(w, 401, "Invalid or expired player URL")
 		return
 	}
@@ -173,7 +176,7 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if route == "messages" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
-	record, err := startAudit(g.dir, uid, name, route, body, keys, ticket)
+	record, err := g.startAudit(ctx, uid, name, route, body, keys, ticket)
 	if err != nil {
 		reject(w, 503, "Audit storage unavailable")
 		return
@@ -206,8 +209,17 @@ func main() {
 	if err != nil {
 		log.Fatal("Missing provider catalog")
 	}
+	cfg, err := pgxpool.ParseConfig("")
+	if err != nil {
+		log.Fatal("Invalid audit database configuration")
+	}
+	cfg.MaxConns = 8
+	pool, err := pgxpool.NewWithConfig(context.Background(), cfg)
+	if err != nil {
+		log.Fatal("Cannot open audit pool")
+	}
 	server := &http.Server{
-		Addr: ":11453", Handler: newGateway(os.Getenv("LLM_SIGNING_KEY"), "audit", catalog),
+		Addr: ":11453", Handler: newGateway(os.Getenv("LLM_SIGNING_KEY"), "audit", catalog, postgres{pool}),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 60 * time.Second,
 		WriteTimeout: 11 * time.Minute, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10,
 	}

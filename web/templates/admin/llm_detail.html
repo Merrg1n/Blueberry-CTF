@@ -1,25 +1,58 @@
 {% extends "admin/adminbase.html" %}
 {% set menu_active = "llm" %}
 {% block body %}
+{% set view = 'branches' if branches else 'requests' %}
+{% set uid = record.uid %}
 <style>
-    .audit pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 36em; overflow-y: auto }
+    .audit { overflow-wrap: anywhere }
+    .audit pre { white-space: pre-wrap; max-height: 36em; overflow-y: auto; margin: .5em 0 }
     .audit summary { cursor: pointer }
+    .audit .timeline { max-height: 16em; overflow: auto; margin-bottom: 1em }
+    .audit .turn { padding: .85em 0; border-top: 1px solid rgba(128,128,128,.28) }
 </style>
 <div class="audit">
-    <a href="{{ url_for('llm.records', uid=uid) }}">← 选手 #{{ uid }} 的全部请求</a>
-    <a class="ui right floated basic button" href="{{ url_for('llm.detail', uid=uid, name=name, download=1) }}">下载完整记录</a>
-    <h3 class="ui header">{{ provider }} / {{ head.endpoint }}</h3>
-    <p>{{ stamp }}　·　HTTP {{ status }}　·　{{ state }}　·　{{ duration }} ms</p>
-    {% for role, content in messages %}
-    <div class="ui segment">
-        <strong>{{ role }}</strong>
-        <pre>{{ content }}</pre>
+    <a href="{{ url_for('llm.records', uid=uid) }}"><i class="arrow left icon"></i>选手 #{{ uid }} 的对话</a>
+    {% if available %}
+    <a class="ui right floated basic button" href="{{ url_for('llm.detail', uid=uid, name=record.id, download=1) }}"><i class="download icon"></i>下载完整记录</a>
+    {% endif %}
+    <h3 class="ui header">{{ record.provider }} / {{ record.endpoint }}</h3>
+    <p>{{ timestamp(record.started_at) }}　·　HTTP {{ record.status or '…' }}　·　{{ record.state }}
+        {% if record.duration_ms is not none %}　·　{{ record.duration_ms }} ms{% endif %}</p>
+    <div class="ui secondary pointing menu" id="branches">
+        <a class="{{ 'active' if branches }} item" href="{{ url_for('llm.detail', uid=uid, name=record.id) }}"><i class="code branch icon"></i>分支</a>
+        <a class="{{ 'active' if not branches }} item" href="{{ url_for('llm.detail', uid=uid, name=record.id, view='requests') }}">本对话全部请求</a>
     </div>
+    <div class="timeline">
+        <table class="ui very basic compact table">
+            <thead><tr><th>{{ '分支末次请求' if branches else '请求时间' }}</th><th>服务商</th><th>消息数</th>{% if branches %}<th>同一历史请求数</th>{% endif %}<th>状态</th></tr></thead>
+            <tbody>
+            {% for row in rows %}
+            <tr class="{{ 'active' if record.id == row.id }}">
+                <td><a href="{{ url_for('llm.detail', uid=uid, name=row.id, view=view, page=page) }}">{{ timestamp(row.started_at) }}</a></td>
+                <td>{{ row.provider }}</td><td>{{ row.depth }}</td>
+                {% if branches %}<td>{{ row.attempts }}</td>{% endif %}
+                <td>{{ row.status or '…' }} {{ row.state }}</td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if page > 1 %}<a class="ui basic button" href="{{ url_for('llm.detail', uid=uid, name=record.id, view=view, page=page-1) }}">上一页</a>{% endif %}
+    {% if more %}<a class="ui basic button" href="{{ url_for('llm.detail', uid=uid, name=record.id, view=view, page=page+1) }}">下一页</a>{% endif %}
+    {% for role, content, folded, index in messages %}
+    {% if folded %}
+    <details class="turn"><summary><strong>{{ role }}</strong></summary><pre>{{ content }}</pre></details>
+    {% else %}
+    <div class="turn"><strong>{{ role }}</strong><pre>{{ content }}</pre></div>
+    {% endif %}
+    {% if index in forks %}
+    <a href="{{ url_for('llm.detail', uid=uid, name=record.id, _anchor='branches') }}"><i class="code branch icon"></i>此处有分支</a>
+    {% endif %}
     {% endfor %}
     <div class="ui secondary segment">
         <strong>服务商回复</strong>
-        <pre>{{ reply or '没有可显示的文本。请查看完整记录。' }}</pre>
+        <pre>{{ reply or ('没有可显示的文本。' if available else '响应尚未完成或文件缺失。') }}</pre>
     </div>
-    <details><summary>完整请求参数</summary><pre>{{ pretty(head.request) }}</pre></details>
+    <details><summary>完整请求参数</summary><pre>{{ pretty(body) }}</pre></details>
 </div>
 {% endblock %}

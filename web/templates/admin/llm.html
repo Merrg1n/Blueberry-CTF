@@ -2,7 +2,13 @@
 {% set menu_active = "llm" %}
 {% block body %}
 <h2 class="ui header">LLM Audit</h2>
+{% set view = 'conversations' if grouped else 'requests' %}
+<div class="ui secondary pointing menu">
+    <a class="{{ 'active' if grouped }} item" href="{{ url_for('llm.records', uid=uid, provider=provider) }}">对话</a>
+    <a class="{{ 'active' if not grouped }} item" href="{{ url_for('llm.records', uid=uid, provider=provider, view='requests') }}">全部请求</a>
+</div>
 <form class="ui form" method="get">
+    <input type="hidden" name="view" value="{{ view }}">
     <div class="fields">
         <div class="four wide field">
             <label>选手 ID</label>
@@ -20,22 +26,22 @@
         <div class="field"><label>&nbsp;</label><button class="ui button">筛选</button></div>
     </div>
 </form>
-<p>共 {{ total }} 条记录，每页 50 条。流式请求结束后可查看。</p>
 <table class="ui compact striped table">
-    <thead><tr><th>时间</th><th>选手</th><th>服务商</th><th>HTTP</th><th>状态</th></tr></thead>
+    <thead><tr><th>{{ '最近请求' if grouped else '时间' }}</th><th>选手</th><th>服务商</th>{% if grouped %}<th>请求数</th>{% endif %}<th>HTTP</th><th>状态</th></tr></thead>
     <tbody>
-    {% for name, player, src, status, state in rows %}
+    {% for row in rows %}
     <tr>
-        <td><a href="{{ url_for('llm.detail', uid=player, name=name) }}">{{ timestamp(name) }}</a></td>
-        <td><a href="{{ url_for('admin.show_user_detail', uid=player) }}">#{{ player }}</a></td>
-        <td>{{ providers.get(src, {}).get('name', src) }}</td>
-        <td>{{ status }}</td><td>{{ state }}</td>
+        <td><a href="{{ url_for('llm.detail', uid=row.uid, name=row.id) }}">{{ timestamp(row.started_at) }}</a></td>
+        <td><a href="{{ url_for('admin.show_user_detail', uid=row.uid) }}">#{{ row.uid }}</a></td>
+        <td>{{ providers.get(row.provider, {}).get('name', row.provider) }}</td>
+        {% if grouped %}<td>{{ row.attempts }}</td>{% endif %}
+        <td>{{ row.status or '…' }}</td><td>{{ row.state }}</td>
     </tr>
     {% else %}
-    <tr><td colspan="5">没有符合条件的请求</td></tr>
+    <tr><td colspan="{{ 6 if grouped else 5 }}">没有符合条件的请求</td></tr>
     {% endfor %}
     </tbody>
 </table>
-{% if page > 1 %}<a class="ui basic button" href="{{ url_for('llm.records', uid=uid, provider=provider, page=page-1) }}">上一页</a>{% endif %}
-{% if page*50 < total %}<a class="ui basic button" href="{{ url_for('llm.records', uid=uid, provider=provider, page=page+1) }}">下一页</a>{% endif %}
+{% if page > 1 %}<a class="ui basic button" href="{{ url_for('llm.records', uid=uid, provider=provider, view=view, page=page-1) }}">上一页</a>{% endif %}
+{% if more %}<a class="ui basic button" href="{{ url_for('llm.records', uid=uid, provider=provider, view=view, page=page+1) }}">下一页</a>{% endif %}
 {% endblock %}

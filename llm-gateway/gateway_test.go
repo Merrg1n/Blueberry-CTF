@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,13 +24,29 @@ import (
 const testKey = "only-a-test-not-a-provider-key"
 const prompt = "{\"model\":\"demo\",\"messages\":[{\"role\":\"user\",\"content\":\"你好\"}]}"
 
+type testStore struct {
+	requests sync.Map
+	states   sync.Map
+	err      error
+}
+
+func (s *testStore) insert(_ context.Context, a *audit, body any) error {
+	s.requests.Store(a.id, body)
+	return s.err
+}
+
+func (s *testStore) finish(_ context.Context, a *audit, elapsed int64) error {
+	s.states.Store(a.id, fmt.Sprintf("%d.%s", a.status, a.state))
+	return nil
+}
+
 func setup(t *testing.T, handler http.HandlerFunc) *gateway {
 	t.Helper()
 	catalog, err := os.ReadFile("providers.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := newGateway(strings.Repeat("x", 32), t.TempDir(), catalog)
+	g := newGateway(strings.Repeat("x", 32), t.TempDir(), catalog, &testStore{})
 	upstream := httptest.NewTLSServer(handler)
 	t.Cleanup(upstream.Close)
 	g.client.Transport = upstream.Client().Transport
@@ -108,9 +125,18 @@ func TestForwardAndRedact(t *testing.T) {
 	if w.Code != 401 || w.Header().Get("Set-Cookie") != "" || !strings.Contains(w.Body.String(), testKey) {
 		t.Fatal("Incorrect upstream response")
 	}
-	raw := readAudit(t, g.dir, "9/*.401.complete.jsonl.zst")
-	if strings.Contains(raw, testKey) || strings.Contains(raw, path) || !strings.Contains(raw, "你好") || !strings.Contains(raw, "invalid") {
+	raw := readAudit(t, g.dir, "9/*.jsonl.zst")
+	if strings.Contains(raw, testKey) || strings.Contains(raw, "你好") || !strings.Contains(raw, "invalid") {
 		t.Error("Incomplete or unredacted audit")
+	}
+	store := g.store.(*testStore)
+	files, _ := filepath.Glob(filepath.Join(g.dir, "9", "*.jsonl.zst"))
+	id := strings.TrimSuffix(filepath.Base(files[0]), ".jsonl.zst")
+	doc, _ := store.requests.Load(id)
+	state, _ := store.states.Load(id)
+	data, _ := json.Marshal(doc)
+	if strings.Contains(string(data), testKey) || strings.Contains(string(data), path) || !strings.Contains(string(data), "你好") || state != "401.complete" {
+		t.Fatal("Incorrect request audit")
 	}
 }
 
@@ -157,10 +183,17 @@ func TestGatewayCredentials(t *testing.T) {
 			if run(g, r).Code != 200 || calls.Load() != 1 {
 				t.Fatal("Expected one successful upstream call")
 			}
-			raw := readAudit(t, g.dir, "1/*.200.complete.jsonl.zst")
+			raw := readAudit(t, g.dir, "1/*.jsonl.zst")
 			if strings.Contains(raw, testKey) || strings.Contains(raw, other) || !strings.Contains(raw, "[redacted]") {
 				t.Fatal("Credential redaction failed")
 			}
+			g.store.(*testStore).requests.Range(func(_, body any) bool {
+				data, err := json.Marshal(body)
+				if err != nil || strings.Contains(string(data), testKey) || strings.Contains(string(data), other) {
+					t.Fatal("Credential leaked into request audit")
+				}
+				return true
+			})
 		})
 	}
 }
@@ -214,6 +247,14 @@ func TestOfflineRoutes(t *testing.T) {
 	if run(g, noKey).Code != 401 {
 		t.Error("Missing API key accepted")
 	}
+	g.store.(*testStore).err = context.DeadlineExceeded
+	if run(g, request(path, prompt)).Code != 503 {
+		t.Error("Database outage did not block upstream")
+	}
+	if files, _ := filepath.Glob(filepath.Join(g.dir, "1", "*")); len(files) != 0 {
+		t.Error("Failed request left a response file")
+	}
+	g.store.(*testStore).err = nil
 	g.dir = filepath.Join(g.dir, "file")
 	if err := os.WriteFile(g.dir, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -255,7 +296,7 @@ func TestStreamingProtocols(t *testing.T) {
 			if !w.Flushed || w.Body.String() != wire {
 				t.Fatal("SSE bytes changed")
 			}
-			raw := readAudit(t, g.dir, "1/*.200.complete.jsonl.zst")
+			raw := readAudit(t, g.dir, "1/*.jsonl.zst")
 			if strings.Contains(raw, testKey) || strings.Contains(raw, "-extra") || !strings.Contains(raw, "hello") {
 				t.Error("Invalid SSE audit")
 			}
@@ -326,9 +367,15 @@ func TestEightyStreams(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	all, _ := filepath.Glob(filepath.Join(g.dir, "*", "*.200.complete.jsonl.zst"))
-	if len(all) != 80 {
-		t.Fatalf("Expected 80 completed audits, got %d", len(all))
+	count := 0
+	g.store.(*testStore).states.Range(func(_, state any) bool {
+		if state == "200.complete" {
+			count++
+		}
+		return true
+	})
+	if count != 80 {
+		t.Fatalf("Expected 80 completed audits, got %d", count)
 	}
 	r, err := open(1, "qwen")
 	if err != nil || r.StatusCode != 200 {
@@ -368,7 +415,14 @@ func TestCancelAndRedirect(t *testing.T) {
 	cancel()
 	resp.Body.Close()
 	server.Close()
-	if len(g.active) != 0 || !strings.Contains(readAudit(t, g.dir, "1/*.200.*.jsonl.zst"), "partial") {
+	var partial bool
+	g.store.(*testStore).states.Range(func(id, state any) bool {
+		if strings.HasPrefix(state.(string), "200.") {
+			partial = strings.Contains(readAudit(t, g.dir, "1/"+id.(string)+".jsonl.zst"), "partial")
+		}
+		return true
+	})
+	if len(g.active) != 0 || !partial {
 		t.Fatal("Interrupted stream did not release its slot or retain data")
 	}
 }

@@ -1,8 +1,12 @@
 services:
+  db:
+    networks: [default, llm_db]
+
   web:
     environment:
       LLM_PUBLIC_URL: ${LLM_PUBLIC_URL:?Set the public HTTP or HTTPS origin of the gateway}
       LLM_SIGNING_KEY: ${LLM_SIGNING_KEY:?Set an independent signing key}
+      LLM_AUDIT_READER_PASSWORD: ${LLM_AUDIT_READER_PASSWORD:?Set the audit reader password}
     volumes:
       - ./llm-gateway/providers.json:/providers.json:ro
       - ./llm-audit:/audit:ro
@@ -13,14 +17,22 @@ services:
       args:
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
     environment:
       LLM_SIGNING_KEY: ${LLM_SIGNING_KEY:?Set an independent signing key}
+      PGHOST: db
+      PGDATABASE: blueberry
+      PGUSER: blueberry_audit
+      PGPASSWORD: ${LLM_AUDIT_PASSWORD:?Set the audit writer password}
+      PGSSLMODE: disable
     volumes:
       - ./llm-gateway/providers.json:/providers.json:ro
       - ./llm-audit:/audit
     ports:
       - "${LLM_LISTEN:-127.0.0.1:11453}:11453"
-    networks: [llm_egress]
+    networks: [llm_egress, llm_db]
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -30,3 +42,5 @@ services:
 
 networks:
   llm_egress:
+  llm_db:
+    internal: true
