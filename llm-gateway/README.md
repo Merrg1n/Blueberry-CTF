@@ -10,9 +10,33 @@ Claude Code 使用 DeepSeek 时，在页面添加 `https://api.deepseek.com/anth
 
 ## 配置
 
-1. 在项目根目录的 `.env` 设置 `LLM_PUBLIC_URL`，例如 `https://ai.ctf.example`，只填写 HTTPS 源地址。设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
+在项目根目录的 `.env` 中选择一种网关入口。`LLM_PUBLIC_URL` 填选手能访问的协议、主机和端口，不加 `/llm` 或 `/v1`。`LLM_LISTEN` 指定宿主机绑定的 IP 和端口，默认只监听 `127.0.0.1:11453`。主站地址单独配置。
+
+### 临时赛场内网直连
+
+将两处 IP 换成服务器的赛场内网地址，无需域名、证书或反向代理。只向比赛网络开放该端口。
+
+```dotenv
+LLM_PUBLIC_URL=http://192.168.10.20:11453
+LLM_LISTEN=192.168.10.20:11453
+```
+
+**仅在可信的隔离网络中使用 HTTP。** 选手客户端和网关之间会明文传输 API Key、个人地址和对话内容。建议使用临时限额密钥。网关到服务商仍使用 HTTPS。部分浏览器客户端可能会阻止 HTTPS 页面调用 HTTP 网关。
+
+### HTTPS 反向代理
+
+```dotenv
+LLM_PUBLIC_URL=https://ai.ctf.example
+LLM_LISTEN=127.0.0.1:11453
+```
+
+公网或不可信网络请使用 HTTPS。网关直连端口只提供 HTTP。将 [Nginx 配置片段](../deploy/llm.nginx) 或 [Caddy 配置片段](../deploy/llm.caddy) 引入网关域名的 HTTPS 站点。网关入口和主站均应部署受客户端信任的证书。关闭所有中间层对个人 URL、请求头和正文的日志采集，避免 URL 出现在错误报告中。
+
+### 部署
+
+1. 在 `.env` 设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
 2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
-3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。将 [Nginx 配置片段](../deploy/llm.nginx) 或 [Caddy 配置片段](../deploy/llm.caddy) 引入网关域名的 HTTPS 站点。部署受客户端信任的证书，主站也需 HTTPS。关闭所有中间层对个人 URL、请求头和正文的日志采集，避免 URL 出现在错误报告中。
+3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。
 4. 从项目根目录使用两个 Compose 文件构建。部署时按原项目的流程启动服务。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。LLM 功能不需要创建数据表。
 
 ```sh
@@ -20,7 +44,7 @@ docker compose -f docker-compose.yml -f compose.llm.yml config --quiet
 docker compose -f docker-compose.yml -f compose.llm.yml build web llm_gateway
 ```
 
-网关仅发布到本机 `127.0.0.1:11453`。通过 `GET /healthz` 可检查进程。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
+向网关直连端口发送 `GET /healthz`，返回 204 表示进程正常。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
 
 通过赛场防火墙限制选手、靶机及主站出网，仅允许网关访问所需服务商。Compose 不会配置赛场防火墙。网关拒绝已知的服务端搜索、远程媒体地址及内置联网工具，普通函数调用和内嵌数据仍可用。赛前请核对服务商实际可用工具。新站每人默认最多 2 个靶机，已有站点按后台 Site 配置执行，排队中的实例也计数。
 

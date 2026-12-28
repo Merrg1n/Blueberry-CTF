@@ -1,7 +1,7 @@
 services:
   web:
     environment:
-      LLM_PUBLIC_URL: ${LLM_PUBLIC_URL:?Set the public HTTPS origin of the gateway}
+      LLM_PUBLIC_URL: ${LLM_PUBLIC_URL:?Set the public HTTP or HTTPS origin of the gateway}
       LLM_SIGNING_KEY: ${LLM_SIGNING_KEY:?Set an independent signing key}
     volumes:
       - ./llm-gateway/providers.json:/providers.json:ro
@@ -19,7 +19,7 @@ services:
       - ./llm-gateway/providers.json:/providers.json:ro
       - ./llm-audit:/audit
     ports:
-      - "127.0.0.1:11453:11453"
+      - "${LLM_LISTEN:-127.0.0.1:11453}:11453"
     networks: [llm_egress]
     read_only: true
     cap_drop: [ALL]

@@ -2,6 +2,12 @@
 {% block basic %}
 <div class="ui text container">
     <h2 class="ui header">LLM API</h2>
+    {% if plain_http %}
+    <div class="ui warning message" role="alert">
+        <div class="header">本场网关使用 HTTP</div>
+        <p>客户端和网关之间会明文传输 API Key、个人地址和对话内容。请仅在可信隔离网络中使用，建议使用临时限额密钥。</p>
+    </div>
+    {% endif %}
     <p>使用自己的 API Key，费用由服务商从你的账户扣除。每人最多同时发起 4 个请求，超出时返回 429。</p>
     <div class="ui segment">
         <h4 class="ui header">比赛审计说明</h4>
@@ -15,7 +21,7 @@
         <div class="field{% if error %} error{% endif %}">
             <label for="api_url">服务商 API Base URL</label>
             <input type="url" id="api_url" name="api_url" placeholder="https://api.example.com/v1" required autocomplete="off" spellcheck="false" aria-describedby="url_help">
-            <p id="url_help">请填入客户端原来的 Base URL，不要附加具体接口或 API Key。添加时会检查比赛白名单。</p>
+            <p id="url_help">请填入服务商原来的 HTTPS Base URL，不要附加具体接口或 API Key。添加时会检查比赛白名单。</p>
             {% if error %}<div class="ui negative message" role="alert">{{ error }}</div>{% endif %}
         </div>
         <div class="field"><label><input type="checkbox" name="ack" value="yes" required> 我已了解并同意上述审计范围</label></div>

@@ -28,17 +28,25 @@ def load_providers():
     return json.loads(providers_path.read_text(encoding="utf-8"))
 
 
-def url_key(url):
-    url = url.strip()
-    if re.search(r"[\x00-\x20\x7f\\?#]", url):
+def parse_url(url):
+    if re.search(r"[\s\x00-\x1f\x7f\\?#]", url):
         return None
     try:
         parts = urlsplit(url)
-        if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or parts.netloc.endswith(":"):
+        if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
             return None
-        return parts.hostname, parts.port if parts.port is not None else 443, parts.path.removesuffix("/")
+        if parts.netloc.endswith(":") or parts.port == 0:
+            return None
+        return parts
     except ValueError:
         return None
+
+
+def url_key(url):
+    parts = parse_url(url.strip())
+    if not parts or parts.scheme != "https":
+        return None
+    return parts.hostname, parts.port or 443, parts.path.removesuffix("/")
 
 
 @bp.after_request
@@ -63,7 +71,11 @@ def access():
     first = int(start.timestamp()) if start else now
     last = int(end.timestamp()) if end else now + 12 * 3600
     available = first <= now < last
-    page = dict(nav="llm", available=available, expires=datetime.fromtimestamp(last))
+    root = current_app.config["LLM_PUBLIC_URL"]
+    gateway = parse_url(root)
+    if not gateway or gateway.path:
+        abort(503)
+    page = dict(nav="llm", available=available, expires=datetime.fromtimestamp(last), plain_http=gateway.scheme == "http")
     if request.method == "POST":
         if not available or request.form.get("ack") != "yes":
             abort(403)
@@ -75,10 +87,6 @@ def access():
         if len(matches) != 1:
             return render_template("llm/access.html", **page, error="该地址未通过白名单校验，请核对域名、端口和路径，或联系主办方。"), 400
         name, provider = matches[0]
-        root = current_app.config["LLM_PUBLIC_URL"]
-        parts = urlsplit(root)
-        if parts.scheme != "https" or not parts.hostname or parts.path or parts.username or parts.query or parts.fragment:
-            abort(503)
         claim = f"{name}/{g.user['id']}.{first}.{last}"
         signature = hmac.new(signing_key, claim.encode(), hashlib.sha256).hexdigest()
         suffix = "" if "messages" in provider["routes"] else "/v1"

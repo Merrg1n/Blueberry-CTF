@@ -63,6 +63,7 @@ class WebTests(unittest.TestCase):
         self.player = {"id": 17, "username": "player", "is_admin": False, "email": "p@example.invalid"}
         connection.execute.reset_mock()
         connection.execute.return_value.fetchone.return_value = self.player
+        self.addCleanup(app.config.update, LLM_PUBLIC_URL=app.config["LLM_PUBLIC_URL"])
         app.config.update(START_TIME=None, END_TIME=None)
         with self.client.session_transaction() as session:
             session["user_id"] = 17
@@ -75,6 +76,7 @@ class WebTests(unittest.TestCase):
         page = self.client.get("/user/llm")
         self.assertEqual(page.status_code, 200)
         self.assertIn("比赛审计说明", page.text)
+        self.assertNotIn("明文", page.text)
         self.assertIn('name="api_url"', page.text)
         self.assertNotIn("DeepSeek", page.text)
         self.assertNotIn("api.deepseek.com", page.text)
@@ -86,6 +88,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.get("/admin/llm").status_code, 403)
         access = self.add_url(url)
         self.assertEqual(access.status_code, 200)
+        self.assertNotIn("明文", access.text)
         self.assertIn("/llm/deepseek/17.", access.text)
         self.assertEqual(access.text.count("https://llm.example.invalid/llm/"), 1)
         self.assertIn("no-store", access.headers["Cache-Control"])
@@ -93,6 +96,25 @@ class WebTests(unittest.TestCase):
         for start, end in [(datetime.now()+timedelta(days=1), None), (None, datetime.now()-timedelta(days=1))]:
             app.config.update(START_TIME=start, END_TIME=end)
             self.assertEqual(self.add_url(url).status_code, 403)
+
+    def test_http_gateway(self):
+        app.config["LLM_PUBLIC_URL"] = "http://192.168.10.20:8080"
+        self.assertIn("明文", self.client.get("/user/llm").text)
+        self.assertEqual(self.add_url("http://api.deepseek.com/v1").status_code, 400)
+        page = self.add_url("https://api.deepseek.com/v1")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("明文", page.text)
+        self.assertIn('readonly value="http://192.168.10.20:8080/llm/deepseek/17.', page.text)
+
+    def test_invalid_gateway_origin(self):
+        for origin in [
+            "ftp://gateway", "http://:8080", "http://user:pass@gateway", "https://gateway/path",
+            "http://gateway?q=1", "https://gateway#fragment", "http://[bad", "http://gateway:",
+            "http://gateway:0", "https://gateway:65536", "http://gateway:bad",
+        ]:
+            with self.subTest(origin=origin):
+                app.config["LLM_PUBLIC_URL"] = origin
+                self.assertEqual(self.add_url("https://api.deepseek.com/v1").status_code, 503)
 
     def test_provider_urls(self):
         for url, name, suffix in [
@@ -148,6 +170,7 @@ class WebTests(unittest.TestCase):
 
     @unittest.skipUnless(os.environ.get("TEST_GATEWAY"), "Requires gateway binary and test certificate")
     def test_signed_url_to_admin_replay(self):
+        app.config["LLM_PUBLIC_URL"] = "http://127.0.0.1:11453"
         upstream = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         self.addCleanup(upstream.server_close)
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -175,11 +198,12 @@ class WebTests(unittest.TestCase):
                 page = self.add_url(client_url)
                 self.assertEqual(page.status_code, 200)
                 self.assertNotIn(target, page.text)
-                path = urlsplit(re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1]).path
+                url = re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1]
+                self.assertTrue(url.startswith("http://127.0.0.1:11453/llm/local-mock/17."))
                 body = {"model": "demo", "stream": True,
                         "messages": [{"role": "user", "content": "<script>unsafe()</script> 中文 " + key},
                                      {"role": "tool", "content": "tool result"}]}
-                req = Request("http://127.0.0.1:11453"+path+"/chat/completions", data=json.dumps(body).encode(),
+                req = Request(url + "/chat/completions", data=json.dumps(body).encode(),
                               headers={"Authorization": "Bearer " + key, "Content-Type": "application/json"})
                 with urlopen(req, timeout=5) as response:
                     self.assertIn(key, response.read().decode())
@@ -203,7 +227,7 @@ class WebTests(unittest.TestCase):
                 raw = stream.read().decode()
         self.assertIn("[DONE]", raw)
         self.assertNotIn(key, raw)
-        self.assertNotIn(path, raw)
+        self.assertNotIn(urlsplit(url).path, raw)
         self.assertEqual(self.client.get("/admin/llm/17/nope").status_code, 404)
 
 

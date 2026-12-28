@@ -20,6 +20,7 @@ def generate() -> str:
         f"PGSQL_LISTEN=127.0.0.1:11450\n"
         f"WEB_LISTEN=127.0.0.1:11451\n"
         f"ADMINER_LISTEN=127.0.0.1:11452\n"
+        f"LLM_LISTEN=127.0.0.1:11453\n"
     )
 
 
