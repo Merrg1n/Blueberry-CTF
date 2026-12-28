@@ -6,25 +6,47 @@ import (
 	"strings"
 )
 
-func credentials(h http.Header, route string) (string, string) {
+type apiKeys struct {
+	bearer string
+	apiKey string
+}
+
+func credentials(h http.Header) (apiKeys, bool) {
 	token, key := h.Values("Authorization"), h.Values("X-Api-Key")
-	if len(token)+len(key) != 1 {
-		return "", ""
+	if len(token) > 1 || len(key) > 1 || len(token)+len(key) == 0 {
+		return apiKeys{}, false
 	}
-	var name, value string
+	var keys apiKeys
 	if len(token) == 1 {
 		scheme, raw, ok := strings.Cut(token[0], " ")
-		if !ok || !strings.EqualFold(scheme, "Bearer") {
-			return "", ""
+		if !ok || !strings.EqualFold(scheme, "Bearer") || !validKey(raw) {
+			return apiKeys{}, false
 		}
-		name, value = "Authorization", raw
-	} else if route == "messages" {
-		name, value = "X-Api-Key", key[0]
+		keys.bearer = raw
 	}
-	if len(value) > 1024 || strings.ContainsAny(value, " \t,") {
-		return "", ""
+	if len(key) == 1 {
+		if !validKey(key[0]) {
+			return apiKeys{}, false
+		}
+		keys.apiKey = key[0]
 	}
-	return name, value
+	return keys, true
+}
+
+func validKey(value string) bool {
+	return value != "" && len(value) <= 1024 && !strings.ContainsAny(value, " \t,")
+}
+
+func (keys apiKeys) apply(h http.Header, route string) {
+	if route == "messages" && keys.apiKey != "" {
+		h.Set("X-Api-Key", keys.apiKey)
+		return
+	}
+	key := keys.bearer
+	if key == "" {
+		key = keys.apiKey
+	}
+	h.Set("Authorization", "Bearer "+key)
 }
 
 func allowed(body []byte, route string) bool {

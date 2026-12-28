@@ -140,9 +140,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer g.release(uid)
-	auth, key := credentials(r.Header, route)
-	if key == "" {
-		reject(w, 401, "Supply one upstream API key")
+	keys, ok := credentials(r.Header)
+	if !ok {
+		reject(w, 401, "Missing or invalid upstream API key")
 		return
 	}
 	var body []byte
@@ -166,14 +166,14 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(w, 502, "Provider configuration error")
 		return
 	}
-	req.Header.Set(auth, r.Header.Get(auth))
+	keys.apply(req.Header, route)
 	if r.Method == "POST" {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	if route == "messages" {
 		req.Header.Set("Anthropic-Version", "2023-06-01")
 	}
-	record, err := startAudit(g.dir, uid, name, route, body, key, ticket)
+	record, err := startAudit(g.dir, uid, name, route, body, keys, ticket)
 	if err != nil {
 		reject(w, 503, "Audit storage unavailable")
 		return

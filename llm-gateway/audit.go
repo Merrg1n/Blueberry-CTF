@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -71,7 +72,18 @@ func (a *audit) payload(raw []byte) any {
 	return a.scrub(v)
 }
 
-func startAudit(root, uid, name, route string, body []byte, key, ticket string) (*audit, error) {
+func redactor(values ...string) *strings.Replacer {
+	slices.SortFunc(values, func(a, b string) int { return len(b) - len(a) })
+	var pairs []string
+	for _, value := range values {
+		if value != "" {
+			pairs = append(pairs, value, "[redacted]")
+		}
+	}
+	return strings.NewReplacer(pairs...)
+}
+
+func startAudit(root, uid, name, route string, body []byte, keys apiKeys, ticket string) (*audit, error) {
 	dir := filepath.Join(root, uid)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
@@ -87,7 +99,7 @@ func startAudit(root, uid, name, route string, body []byte, key, ticket string) 
 		return nil, err
 	}
 	a := &audit{file: f, z: z, enc: json.NewEncoder(z), started: now, status: 502, state: "incomplete",
-		secrets: strings.NewReplacer(ticket, "[redacted]", key, "[redacted]")}
+		secrets: redactor(ticket, keys.bearer, keys.apiKey)}
 	if err := a.enc.Encode(map[string]any{"endpoint": route, "request": a.payload(body)}); err == nil {
 		err = z.Flush()
 		if err == nil {

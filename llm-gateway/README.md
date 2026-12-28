@@ -4,6 +4,8 @@
 
 在「已添加的地址」中复制个人 Base URL 到客户端，保留原来的 API Key。使用同一账号再次打开页面，可查看并复制仍在有效期内的地址。每个服务商 ID 只保留最近一次添加的记录。地址过期后需重新添加。
 
+网关接受 `Authorization: Bearer …` 和 `X-Api-Key`，也允许客户端同时发送两者。`/v1/messages` 优先转发 `X-Api-Key`，只有 Bearer 时保留 Bearer。其他接口优先转发 Bearer，只有 `X-Api-Key` 时将其转换为 Bearer。网关只向上游发送一个鉴权头，不会换用另一份密钥重试。两份密钥在审计中都会脱敏。重复同名鉴权头或密钥格式错误会返回 401。
+
 个人地址与选手、服务商和比赛时间绑定，请勿分享。未配置结束时间时，地址有效期为 12 小时。已签发地址按签发时的时间校验，修改比赛时间后如需立即撤销旧地址，请同时轮换 Web 和网关的签名密钥。
 
 Claude Code 使用 DeepSeek 时，在页面添加 `https://api.deepseek.com/anthropic`，将生成的个人 Base URL 原样填入 `ANTHROPIC_BASE_URL`。Claude Code 会自动添加 `/v1/messages`。保留原有的 DeepSeek 模型和 API Key 配置。在断网环境中可设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。

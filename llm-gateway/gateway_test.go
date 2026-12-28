@@ -114,6 +114,77 @@ func TestForwardAndRedact(t *testing.T) {
 	}
 }
 
+func TestGatewayCredentials(t *testing.T) {
+	const other = "second-test-credential"
+	for _, tc := range []struct {
+		provider, route, bearer, key, wantBearer, wantKey string
+	}{
+		{"qwen", "responses", testKey, other, testKey, ""},
+		{"qwen", "responses", testKey, testKey, testKey, ""},
+		{"qwen", "responses", "", other, other, ""},
+		{"deepseek", "chat/completions", testKey, other, testKey, ""},
+		{"deepseek", "chat/completions", "", other, other, ""},
+		{"deepseek", "models", testKey, other, testKey, ""},
+		{"deepseek", "models", "", other, other, ""},
+		{"deepseek-anthropic", "messages", testKey, other, "", other},
+		{"deepseek-anthropic", "messages", testKey, "", testKey, ""},
+		{"deepseek-anthropic", "messages", "", other, "", other},
+	} {
+		t.Run(tc.route, func(t *testing.T) {
+			var calls atomic.Int32
+			g := setup(t, func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				auth, key := r.Header.Values("Authorization"), r.Header.Values("X-Api-Key")
+				if len(auth)+len(key) != 1 || (tc.wantBearer != "" && r.Header.Get("Authorization") != "Bearer "+tc.wantBearer) || r.Header.Get("X-Api-Key") != tc.wantKey {
+					t.Error("Unexpected upstream authentication")
+				}
+				fmt.Fprintf(w, "{\"result\":\"%s %s\"}", tc.bearer, tc.key)
+			})
+			body := strings.Replace(prompt, "你好", tc.bearer+" "+tc.key, 1)
+			if tc.route == "responses" {
+				body = strings.Replace(body, "messages", "input", 1)
+			}
+			r := request(signed(g, 1, tc.provider, tc.route, 60), body)
+			if tc.route == "models" {
+				r.Method, r.Body = http.MethodGet, http.NoBody
+			}
+			if tc.bearer == "" {
+				r.Header.Del("Authorization")
+			}
+			if tc.key != "" {
+				r.Header.Set("X-Api-Key", tc.key)
+			}
+			if run(g, r).Code != 200 || calls.Load() != 1 {
+				t.Fatal("Expected one successful upstream call")
+			}
+			raw := readAudit(t, g.dir, "1/*.200.complete.jsonl.zst")
+			if strings.Contains(raw, testKey) || strings.Contains(raw, other) || !strings.Contains(raw, "[redacted]") {
+				t.Fatal("Credential redaction failed")
+			}
+		})
+	}
+}
+
+func TestInvalidCredentials(t *testing.T) {
+	g := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("Unexpected upstream call") })
+	for _, h := range []http.Header{
+		{"Authorization": {"Bearer "}},
+		{"Authorization": {"Basic demo"}, "X-Api-Key": {testKey}},
+		{"Authorization": {"Bearer a", "Bearer b"}, "X-Api-Key": {testKey}},
+		{"Authorization": {"Bearer " + testKey}, "X-Api-Key": {"a", "b"}},
+		{"Authorization": {"Bearer " + testKey}, "X-Api-Key": {"a,b"}},
+		{"X-Api-Key": {""}},
+		{"X-Api-Key": {"a b"}},
+		{"X-Api-Key": {strings.Repeat("a", 1025)}},
+	} {
+		r := request(signed(g, 1, "qwen", "responses", 60), "")
+		r.Header = h
+		if run(g, r).Code != http.StatusUnauthorized {
+			t.Fatal("Malformed credentials accepted")
+		}
+	}
+}
+
 func TestOfflineRoutes(t *testing.T) {
 	g := setup(t, func(http.ResponseWriter, *http.Request) { t.Error("Unexpected upstream call") })
 	path := signed(g, 1, "deepseek", "chat/completions", 60)
@@ -161,7 +232,7 @@ func TestStreamingProtocols(t *testing.T) {
 		{"qwen", "responses", "{\"type\":\"response.completed\"}"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			wire := "data: {\"delta\":\"hello " + testKey + "\"}\r\n\r\ndata: " + test.end + "\n\n"
+			wire := "data: {\"delta\":\"hello " + testKey + " " + testKey + "-extra\"}\r\n\r\ndata: " + test.end + "\n\n"
 			g := setup(t, func(w http.ResponseWriter, r *http.Request) {
 				if test.route == "messages" && (r.Header.Get("X-Api-Key") != testKey || r.Header.Get("Anthropic-Version") == "") {
 					t.Error("Missing Anthropic headers")
@@ -175,15 +246,17 @@ func TestStreamingProtocols(t *testing.T) {
 			}
 			r := request(signed(g, 1, test.name, test.route, 60), body)
 			if test.route == "messages" {
-				r.Header.Del("Authorization")
 				r.Header.Set("X-Api-Key", testKey)
+				r.Header.Set("Authorization", "Bearer "+testKey+"-extra")
+			} else {
+				r.Header.Set("X-Api-Key", testKey+"-extra")
 			}
 			w := run(g, r)
 			if !w.Flushed || w.Body.String() != wire {
 				t.Fatal("SSE bytes changed")
 			}
 			raw := readAudit(t, g.dir, "1/*.200.complete.jsonl.zst")
-			if strings.Contains(raw, testKey) || !strings.Contains(raw, "hello") {
+			if strings.Contains(raw, testKey) || strings.Contains(raw, "-extra") || !strings.Contains(raw, "hello") {
 				t.Error("Invalid SSE audit")
 			}
 		})
