@@ -1,7 +1,7 @@
 FROM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY go.mod go.sum ./
-ARG GOPROXY=https://proxy.golang.org,direct
+ARG GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
 RUN go mod download
 COPY *.go ./
 RUN CGO_ENABLED=0 go build -trimpath -o /gateway .
