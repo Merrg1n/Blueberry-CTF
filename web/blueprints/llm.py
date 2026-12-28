@@ -15,13 +15,30 @@ from flask import Blueprint, abort, current_app, g, render_template, request, se
 from util.wrapper import admin_required, login_required
 
 bp = Blueprint("llm", __name__)
-catalog = json.loads(Path(os.environ.get("LLM_PROVIDERS", "/providers.json")).read_text())
+providers_path = Path(os.environ.get("LLM_PROVIDERS", "/providers.json"))
 audit_dir = Path(os.environ.get("LLM_AUDIT_DIR", "/audit"))
 signing_key = os.environ["LLM_SIGNING_KEY"].encode()
 record_name = re.compile(r"(\d{13})_([a-z0-9-]+)_\d+\.(\d{3})\.([a-z_]+)\.jsonl\.zst")
 
 if len(signing_key) < 32:
     raise ValueError("LLM_SIGNING_KEY must be at least 32 bytes")
+
+
+def load_providers():
+    return json.loads(providers_path.read_text(encoding="utf-8"))
+
+
+def url_key(url):
+    url = url.strip()
+    if re.search(r"[\x00-\x20\x7f\\?#]", url):
+        return None
+    try:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname or "@" in parts.netloc or parts.netloc.endswith(":"):
+            return None
+        return parts.hostname, parts.port if parts.port is not None else 443, parts.path.removesuffix("/")
+    except ValueError:
+        return None
 
 
 @bp.after_request
@@ -45,22 +62,28 @@ def access():
     end = current_app.config.get("END_TIME")
     first = int(start.timestamp()) if start else now
     last = int(end.timestamp()) if end else now + 12 * 3600
-    urls = {}
     available = first <= now < last
+    page = dict(nav="llm", available=available, expires=datetime.fromtimestamp(last))
     if request.method == "POST":
         if not available or request.form.get("ack") != "yes":
             abort(403)
+        address = url_key(request.form.get("api_url", ""))
+        if not address:
+            return render_template("llm/access.html", **page, error="请填写完整的 HTTPS Base URL，不要包含账号、参数或片段。"), 400
+        matches = [(name, provider) for name, provider in load_providers().items()
+                   if any(url_key(url) == address for url in provider.get("urls", [provider["base"]]))]
+        if len(matches) != 1:
+            return render_template("llm/access.html", **page, error="该地址未通过白名单校验，请核对域名、端口和路径，或联系主办方。"), 400
+        name, provider = matches[0]
         root = current_app.config["LLM_PUBLIC_URL"]
         parts = urlsplit(root)
         if parts.scheme != "https" or not parts.hostname or parts.path or parts.username or parts.query or parts.fragment:
             abort(503)
-        for name, provider in catalog.items():
-            claim = f"{name}/{g.user['id']}.{first}.{last}"
-            signature = hmac.new(signing_key, claim.encode(), hashlib.sha256).hexdigest()
-            suffix = "" if "messages" in provider["routes"] else "/v1"
-            urls[name] = f"{root}/llm/{claim}-{signature}{suffix}"
-    return render_template("llm/access.html", nav="llm", providers=catalog, urls=urls,
-                           available=available, expires=datetime.fromtimestamp(last))
+        claim = f"{name}/{g.user['id']}.{first}.{last}"
+        signature = hmac.new(signing_key, claim.encode(), hashlib.sha256).hexdigest()
+        suffix = "" if "messages" in provider["routes"] else "/v1"
+        page.update(name=name, provider=provider, url=f"{root}/llm/{claim}-{signature}{suffix}")
+    return render_template("llm/access.html", **page)
 
 
 @bp.get("/admin/llm")
@@ -80,7 +103,7 @@ def records():
             rows.append((name, folder.name, match[2], match[3], match[4]))
     rows.sort(reverse=True)
     visible = rows[(page - 1) * 50:page * 50]
-    return render_template("admin/llm.html", providers=catalog, rows=visible, uid=uid, provider=provider,
+    return render_template("admin/llm.html", providers=load_providers(), rows=visible, uid=uid, provider=provider,
                            total=len(rows), page=page, timestamp=timestamp)
 
 

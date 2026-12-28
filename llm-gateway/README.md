@@ -1,15 +1,17 @@
 # 断网比赛的 LLM 网关
 
-选手在 Blueberry 的 **LLM** 页面确认审计范围，复制个人 Base URL，在客户端保留自己的服务商 API Key。个人地址与选手、服务商和比赛时间绑定，不要分享。未配置结束时间时，地址有效期为 12 小时。已签发地址按签发时的时间校验，修改比赛时间后如需立即撤销旧地址，请同时轮换 Web 和网关的签名密钥。
+选手在 Blueberry 的 **LLM** 页面填入客户端原用的 HTTPS Base URL，例如 `https://api.deepseek.com/v1`。不要附加 `/chat/completions` 等接口路径或 API Key。确认审计范围后点击「添加并生成个人地址」，通过白名单校验后将生成的地址复制到客户端，保留原来的 API Key。使用其他地址时点击「继续添加」。
 
-Claude Code 使用 DeepSeek 时，将 **DeepSeek · Anthropic** 的个人 Base URL 原样填入 `ANTHROPIC_BASE_URL`。Claude Code 会自动添加 `/v1/messages`。保留原有的 DeepSeek 模型和 API Key 配置。在断网环境中可设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。
+个人地址与选手、服务商和比赛时间绑定，请勿分享。未配置结束时间时，地址有效期为 12 小时。已签发地址按签发时的时间校验，修改比赛时间后如需立即撤销旧地址，请同时轮换 Web 和网关的签名密钥。
+
+Claude Code 使用 DeepSeek 时，在页面添加 `https://api.deepseek.com/anthropic`，将生成的个人 Base URL 原样填入 `ANTHROPIC_BASE_URL`。Claude Code 会自动添加 `/v1/messages`。保留原有的 DeepSeek 模型和 API Key 配置。在断网环境中可设置 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`。
 
 单个网关进程对同一选手的所有服务商合计限制为 4 个在途请求，超出直接返回 HTTP 429。流式请求一直计数到结束或断开。请只运行一个网关实例。单次请求上限 8 MiB，非流式回复上限 16 MiB，单行 SSE 上限 8 MiB，单次请求最长 10 分钟，比赛结束时中止未完成的上游调用。
 
 ## 配置
 
 1. 在项目根目录的 `.env` 设置 `LLM_PUBLIC_URL`，例如 `https://ai.ctf.example`，只填写 HTTPS 源地址。设置独立的 `LLM_SIGNING_KEY`，可用 `openssl rand -hex 32` 生成。新建环境时 `env-gen.py` 会生成签名密钥。不要覆盖已有的 `.env`。
-2. 核对 [providers.json](providers.json) 中的国内服务商和接口。可删除不需要的入口。只配置主办方核验过的官方 HTTPS 地址，不能让选手编辑该文件。调整后重启 Web 和网关。客户端请求无法指定上游地址，网关不跟随重定向。
+2. 在 [providers.json](providers.json) 中核对选手可填的地址、上游和接口。只配置主办方核验过的 HTTPS 地址，限制该文件的写权限。网关只向配置的上游转发，不跟随重定向。
 3. 在主机上准备 `llm-audit/`，容量根据赛制预留，限制目录读取权限。Web 只读挂载，网关可写。将 [Nginx 配置片段](../deploy/llm.nginx) 或 [Caddy 配置片段](../deploy/llm.caddy) 引入网关域名的 HTTPS 站点。部署受客户端信任的证书，主站也需 HTTPS。关闭所有中间层对个人 URL、请求头和正文的日志采集，避免 URL 出现在错误报告中。
 4. 从项目根目录使用两个 Compose 文件构建。部署时按原项目的流程启动服务。Web 原有入口会执行 `flask init-db`，仅构建不会运行它。LLM 功能不需要创建数据表。
 
@@ -21,6 +23,27 @@ docker compose -f docker-compose.yml -f compose.llm.yml build web llm_gateway
 网关仅发布到本机 `127.0.0.1:11453`。通过 `GET /healthz` 可检查进程。若独立部署网关，需要在两台主机上使用相同签名密钥、白名单和同步时钟，并向主站提供审计目录的只读挂载。
 
 通过赛场防火墙限制选手、靶机及主站出网，仅允许网关访问所需服务商。Compose 不会配置赛场防火墙。网关拒绝已知的服务端搜索、远程媒体地址及内置联网工具，普通函数调用和内嵌数据仍可用。赛前请核对服务商实际可用工具。新站每人默认最多 2 个靶机，已有站点按后台 Site 配置执行，排队中的实例也计数。
+
+## 白名单和 Mock
+
+Web 在每次添加时读取 [providers.json](providers.json)，按 HTTPS 主机、端口和路径匹配。主机名忽略大小写，默认端口为 443，允许末尾多一个斜杠。带账号、查询参数或片段的地址会被拒绝。只有匹配到唯一一个服务商时才签发个人地址。校验过程不会访问选手填写的地址，也不会写入数据库。
+
+- `urls` 列出选手可以填写的 Base URL。省略时只接受 `base`，设为 `[]` 可暂停该服务商的新签发。
+- `base` 是网关实际请求的 HTTPS 上游地址，末尾不加斜杠。`routes` 指定允许追加的接口路径。
+- 只改 `urls` 时，Web 读到新文件后即生效，已签发地址仍然有效。增删服务商或调整 `base`、`routes` 后需重启网关。若编辑器通过替换文件保存，Docker 的单文件挂载可能仍指向旧文件，需重新挂载并核对两个容器中的配置。
+
+在隔离测试环境中，可用下面的配置让选手填入 `https://client.example.invalid/v1`，由网关转发到测试服务器。请替换 `base` 为网关可访问且证书受信任的 Mock 地址，用测试密钥联调。使用独立的服务商 ID，避免已签发的正式地址将真实 API Key 转发到 Mock。
+
+```json
+{
+  "local-mock": {
+    "name": "Mock",
+    "urls": ["https://client.example.invalid/v1"],
+    "base": "https://mock.example.invalid:8443/v1",
+    "routes": ["chat/completions"]
+  }
+}
+```
 
 ## 审计
 

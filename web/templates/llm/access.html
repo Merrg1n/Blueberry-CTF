@@ -2,32 +2,36 @@
 {% block basic %}
 <div class="ui text container">
     <h2 class="ui header">LLM API</h2>
-    <p>使用自己的 API Key，费用由所选服务商从你的账户扣除。每人最多同时发起 4 个请求，超出时返回 429。</p>
+    <p>使用自己的 API Key，费用由服务商从你的账户扣除。每人最多同时发起 4 个请求，超出时返回 429。</p>
     <div class="ui segment">
         <h4 class="ui header">比赛审计说明</h4>
         <p>主办方会按账号保存完整请求和回复，包括系统提示、历史对话、文件、工具调用及其结果，管理员可以查阅并导出记录。请只发送比赛相关内容。</p>
         <p>网关会读取并转发鉴权请求头，不保存其中的 API Key。请勿在对话、附件或工具输出中包含个人信息和密钥。</p>
     </div>
     {% if not available %}
-    <p>比赛期间可领取个人地址。</p>
-    {% elif not urls %}
+    <p>比赛期间可添加 API 地址。</p>
+    {% elif not url %}
     <form method="post" class="ui form">
-        <p>可用服务商　{{ providers.values() | map(attribute='name') | join(' / ') }}</p>
+        <div class="field{% if error %} error{% endif %}">
+            <label for="api_url">服务商 API Base URL</label>
+            <input type="url" id="api_url" name="api_url" placeholder="https://api.example.com/v1" required autocomplete="off" spellcheck="false" aria-describedby="url_help">
+            <p id="url_help">请填入客户端原来的 Base URL，不要附加具体接口或 API Key。添加时会检查比赛白名单。</p>
+            {% if error %}<div class="ui negative message" role="alert">{{ error }}</div>{% endif %}
+        </div>
         <div class="field"><label><input type="checkbox" name="ack" value="yes" required> 我已了解并同意上述审计范围</label></div>
-        <button class="ui primary button" type="submit">领取个人 Base URL</button>
+        <button class="ui primary button" type="submit">添加并生成个人地址</button>
     </form>
     {% else %}
     <p>将下方地址填入客户端的 Base URL，保留原来的 API Key。个人地址与账号绑定，请勿分享。有效期至 {{ expires }}。</p>
     <div class="ui form">
-        {% for name, url in urls.items() %}
         <div class="field">
-            <label for="{{ name }}">{{ providers[name].name }}　·　{{ providers[name].routes | join(' / ') }}</label>
+            <label for="{{ name }}">{{ provider.name }} 个人 Base URL　·　{{ provider.routes | join(' / ') }}</label>
             <div class="ui action input">
                 <input type="text" id="{{ name }}" readonly value="{{ url }}" onfocus="this.select()">
                 <button class="ui button" type="button" onclick="copyURL(this)">复制</button>
             </div>
         </div>
-        {% endfor %}
+        <a class="ui basic button" href="{{ url_for('llm.access') }}">继续添加</a>
     </div>
     <script>
         async function copyURL(button) {

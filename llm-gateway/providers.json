@@ -2,11 +2,13 @@
   "deepseek": {
     "name": "DeepSeek",
     "base": "https://api.deepseek.com/v1",
+    "urls": ["https://api.deepseek.com", "https://api.deepseek.com/v1"],
     "routes": ["chat/completions", "responses", "models"]
   },
   "deepseek-anthropic": {
     "name": "DeepSeek · Anthropic",
     "base": "https://api.deepseek.com/anthropic/v1",
+    "urls": ["https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic/v1"],
     "routes": ["messages"]
   },
   "qwen": {

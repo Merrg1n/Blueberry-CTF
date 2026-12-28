@@ -25,9 +25,10 @@ work = tempfile.TemporaryDirectory()
 directory = Path(work.name)
 audit = directory / "audit"
 audit.mkdir()
+providers = directory / "providers.json"
 os.environ.update(SECRET_KEY=secrets.token_hex(), LLM_SIGNING_KEY=secrets.token_hex(),
                   LLM_PUBLIC_URL="https://llm.example.invalid", LLM_AUDIT_DIR=str(audit),
-                  LLM_PROVIDERS=str(root / "llm-gateway" / "providers.json"))
+                  LLM_PROVIDERS=str(providers))
 database = MagicMock()
 sys.modules["util.db"] = database
 from app import app
@@ -57,6 +58,7 @@ class Provider(BaseHTTPRequestHandler):
 
 class WebTests(unittest.TestCase):
     def setUp(self):
+        providers.write_bytes((root / "llm-gateway" / "providers.json").read_bytes())
         self.client = app.test_client()
         self.player = {"id": 17, "username": "player", "is_admin": False, "email": "p@example.invalid"}
         connection.execute.reset_mock()
@@ -65,23 +67,73 @@ class WebTests(unittest.TestCase):
         with self.client.session_transaction() as session:
             session["user_id"] = 17
 
+    def add_url(self, url):
+        return self.client.post("/user/llm", data={"ack": "yes", "api_url": url})
+
     def test_notice(self):
         self.assertEqual(app.test_client().get("/user/llm").status_code, 302)
         page = self.client.get("/user/llm")
         self.assertEqual(page.status_code, 200)
         self.assertIn("比赛审计说明", page.text)
+        self.assertIn('name="api_url"', page.text)
+        self.assertNotIn("DeepSeek", page.text)
+        self.assertNotIn("api.deepseek.com", page.text)
         self.assertNotIn("/llm/deepseek/", page.text)
         self.assertNotIn("npmmirror", page.text)
         self.assertNotIn("gravatar.pion1eer", page.text)
-        self.assertEqual(self.client.post("/user/llm").status_code, 403)
+        url = "https://api.deepseek.com/v1"
+        self.assertEqual(self.client.post("/user/llm", data={"api_url": url}).status_code, 403)
         self.assertEqual(self.client.get("/admin/llm").status_code, 403)
-        access = self.client.post("/user/llm", data={"ack": "yes"})
+        access = self.add_url(url)
+        self.assertEqual(access.status_code, 200)
         self.assertIn("/llm/deepseek/17.", access.text)
+        self.assertEqual(access.text.count("https://llm.example.invalid/llm/"), 1)
         self.assertIn("no-store", access.headers["Cache-Control"])
         self.assertEqual(access.headers["Referrer-Policy"], "no-referrer")
         for start, end in [(datetime.now()+timedelta(days=1), None), (None, datetime.now()-timedelta(days=1))]:
             app.config.update(START_TIME=start, END_TIME=end)
-            self.assertEqual(self.client.post("/user/llm", data={"ack": "yes"}).status_code, 403)
+            self.assertEqual(self.add_url(url).status_code, 403)
+
+    def test_provider_urls(self):
+        for url, name, suffix in [
+            (" https://API.DEEPSEEK.COM:443/v1/ ", "deepseek", "/v1"),
+            ("https://api.deepseek.com", "deepseek", "/v1"),
+            ("https://api.deepseek.com/anthropic", "deepseek-anthropic", ""),
+            ("https://api.deepseek.com/anthropic/v1/", "deepseek-anthropic", ""),
+            ("https://open.bigmodel.cn/api/paas/v4", "glm", "/v1"),
+        ]:
+            with self.subTest(url=url):
+                page = self.add_url(url)
+                self.assertEqual(page.status_code, 200)
+                self.assertRegex(page.text, rf'/llm/{name}/17\.\d+\.\d+-[a-f0-9]{{64}}{suffix}"')
+                self.assertEqual(page.text.count("https://llm.example.invalid/llm/"), 1)
+
+    def test_rejected_urls(self):
+        self.assertEqual(self.client.post("/user/llm", data={"ack": "yes"}).status_code, 400)
+        for url in [
+            "", "http://api.deepseek.com/v1", "https://[bad", "https://api.deepseek.com:99999/v1",
+            "https://api.deepseek.com:8443/v1", "https://api.deepseek.com.example.org/v1",
+            "https://private-key@api.deepseek.com/v1", "https://api.deepseek.com/v1?key=private-key",
+            "https://api.deepseek.com/v1#private-key", "https://api.deepseek.com/v1/chat/completions",
+            "https://api.deepseek.com/V1", "https://api.deepseek.com/v1/../v1",
+        ]:
+            with self.subTest(url=url):
+                page = self.add_url(url)
+                self.assertEqual(page.status_code, 400)
+                self.assertIn('role="alert"', page.text)
+                self.assertNotIn("private-key", page.text)
+                self.assertNotIn("https://llm.example.invalid/llm/", page.text)
+
+    def test_allowlist_changes(self):
+        url = "https://test.example.invalid:9443/compat/v1"
+        mock = {"name": "Mock", "base": url, "routes": ["models"]}
+        self.assertEqual(self.add_url(url).status_code, 400)
+        providers.write_text(json.dumps({"demo": mock}))
+        self.assertIn("/llm/demo/17.", self.add_url(url).text)
+        providers.write_text(json.dumps({"demo": mock, "other": mock}))
+        self.assertEqual(self.add_url(url).status_code, 400)
+        providers.write_text(json.dumps({"demo": dict(mock, urls=[])}))
+        self.assertEqual(self.add_url(url).status_code, 400)
 
     def test_instance_limit(self):
         self.player.update(instance_type="private", is_visible=True)
@@ -103,8 +155,10 @@ class WebTests(unittest.TestCase):
         upstream.socket = tls.wrap_socket(upstream.socket, server_side=True)
         threading.Thread(target=upstream.serve_forever, daemon=True).start()
         self.addCleanup(upstream.shutdown)
-        (directory / "providers.json").write_text(json.dumps({
-            "deepseek": {"base": f"https://127.0.0.1:{upstream.server_port}/v1", "routes": ["chat/completions"]}
+        target = f"https://127.0.0.1:{upstream.server_port}/v1"
+        client_url = "https://client.example.invalid/v1"
+        providers.write_text(json.dumps({
+            "local-mock": {"name": "Mock", "base": target, "urls": [client_url], "routes": ["chat/completions"]}
         }))
         with subprocess.Popen([os.environ["TEST_GATEWAY"]], cwd=directory) as gateway:
             try:
@@ -117,8 +171,11 @@ class WebTests(unittest.TestCase):
                         time.sleep(0.03)
                 else:
                     self.fail("Gateway failed to start")
-                page = self.client.post("/user/llm", data={"ack": "yes"})
-                path = urlsplit(re.search(r'id="deepseek" readonly value="([^"]+)"', page.text)[1]).path
+                self.assertEqual(self.add_url(target).status_code, 400)
+                page = self.add_url(client_url)
+                self.assertEqual(page.status_code, 200)
+                self.assertNotIn(target, page.text)
+                path = urlsplit(re.search(r'id="local-mock" readonly value="([^"]+)"', page.text)[1]).path
                 body = {"model": "demo", "stream": True,
                         "messages": [{"role": "user", "content": "<script>unsafe()</script> 中文 " + key},
                                      {"role": "tool", "content": "tool result"}]}
@@ -133,7 +190,7 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.get(detail).status_code, 403)
         self.assertEqual(self.client.get(detail + "?download=1").status_code, 403)
         self.player["is_admin"] = True
-        self.assertIn(detail, self.client.get("/admin/llm?uid=17&provider=deepseek").text)
+        self.assertIn(detail, self.client.get("/admin/llm?uid=17&provider=local-mock").text)
         self.assertNotIn(detail, self.client.get("/admin/llm?uid=18").text)
         rendered = self.client.get(detail)
         self.assertIn("mock answer", rendered.text)
