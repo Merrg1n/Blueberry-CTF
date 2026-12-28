@@ -230,6 +230,18 @@ class WebTests(unittest.TestCase):
         self.assertNotIn(urlsplit(url).path, raw)
         self.assertEqual(self.client.get("/admin/llm/17/nope").status_code, 404)
 
+    def test_missing_audit_dir(self):
+        from blueprints import llm as llm_bp
+        self.player["is_admin"] = True
+        original = llm_bp.audit_dir
+        llm_bp.audit_dir = directory / "nonexistent-audit-dir"
+        try:
+            resp = self.client.get("/admin/llm")
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn("共 0 条记录", resp.text)
+        finally:
+            llm_bp.audit_dir = original
+
 
 if __name__ == "__main__":
     unittest.main()

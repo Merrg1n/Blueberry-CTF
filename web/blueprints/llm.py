@@ -101,14 +101,15 @@ def records():
     provider = request.args.get("provider", "")
     page = max(request.args.get("page", 1, type=int), 1)
     rows = []
-    for folder in audit_dir.iterdir():
-        if not folder.name.isdecimal() or not folder.is_dir() or (uid is not None and int(folder.name) != uid):
-            continue
-        for name in os.listdir(folder):
-            match = record_name.fullmatch(name)
-            if not match or (provider and provider != match[2]):
+    if audit_dir.is_dir():
+        for folder in audit_dir.iterdir():
+            if not folder.name.isdecimal() or not folder.is_dir() or (uid is not None and int(folder.name) != uid):
                 continue
-            rows.append((name, folder.name, match[2], match[3], match[4]))
+            for name in os.listdir(folder):
+                match = record_name.fullmatch(name)
+                if not match or (provider and provider != match[2]):
+                    continue
+                rows.append((name, folder.name, match[2], match[3], match[4]))
     rows.sort(reverse=True)
     visible = rows[(page - 1) * 50:page * 50]
     return render_template("admin/llm.html", providers=load_providers(), rows=visible, uid=uid, provider=provider,
