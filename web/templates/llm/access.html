@@ -8,6 +8,9 @@
         <p>客户端和网关之间会明文传输 API Key、个人地址和对话内容。请仅在可信隔离网络中使用，建议使用临时限额密钥。</p>
     </div>
     {% endif %}
+    {% if available %}
+    <p>赛前即可配置并测试 AI。将个人 Base URL 填入客户端，发送一条简短消息确认连接。赛前测试同样会被审计。</p>
+    {% endif %}
     <p>使用自己的 API Key，费用由服务商从你的账户扣除。每人最多同时发起 4 个请求，超出时返回 429。</p>
     {% if error %}<div class="ui negative message" role="alert">{{ error }}</div>{% endif %}
     {% if addresses %}
@@ -28,8 +31,6 @@
             <small>有效期至 {{ item.expires }}　·　{{ item.provider.routes | join(' / ') }}</small>
             {% elif available %}
             <p>已过期，请重新添加。</p>
-            {% else %}
-            <p>当前不在比赛时间内。</p>
             {% endif %}
         </div>
         {% endfor %}
@@ -54,7 +55,7 @@
         <p>网关会读取并转发鉴权请求头，不保存其中的 API Key。请勿在对话、附件或工具输出中包含个人信息和密钥。</p>
     </div>
     {% if not available %}
-    <p>比赛期间可添加 API 地址。</p>
+    <p>比赛已结束，无法再添加或使用个人地址。</p>
     {% else %}
     <form method="post" action="{{ url_for('llm.access') }}" class="ui form">
         <div class="field">

@@ -109,11 +109,9 @@ def page_error(error):
 @login_required
 def access():
     now = int(time.time())
-    start = current_app.config.get("START_TIME")
     end = current_app.config.get("END_TIME")
-    first = int(start.timestamp()) if start else now
     last = int(end.timestamp()) if end else now + 12 * 3600
-    available = first <= now < last
+    available = now < last
     root = current_app.config["LLM_PUBLIC_URL"]
     gateway = parse_url(root)
     if not gateway or gateway.path:
@@ -134,7 +132,7 @@ def access():
         else:
             name, source = options[address]
             try:
-                save_address(name, source, first, last)
+                save_address(name, source, now, last)
             except OSError:
                 current_app.logger.exception("Could not save LLM address")
                 status, error = 503, "个人地址保存失败，请稍后重试或联系主办方。"

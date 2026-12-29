@@ -102,9 +102,8 @@ class WebTests(unittest.TestCase):
         self.assertEqual(access.text.count("https://llm.example.invalid/llm/"), 1)
         self.assertIn("no-store", access.headers["Cache-Control"])
         self.assertEqual(access.headers["Referrer-Policy"], "no-referrer")
-        for start, end in [(datetime.now()+timedelta(days=1), None), (None, datetime.now()-timedelta(days=1))]:
-            app.config.update(START_TIME=start, END_TIME=end)
-            self.assertEqual(self.add_url(url).status_code, 403)
+        app.config.update(END_TIME=datetime.now() - timedelta(days=1))
+        self.assertEqual(self.add_url(url).status_code, 403)
 
     def test_contest_calendar(self):
         def configure(start, end):
@@ -125,12 +124,22 @@ class WebTests(unittest.TestCase):
             clock.now.return_value = start - timedelta(seconds=1)
             self.assertEqual(self.client.get("/problem/").status_code, 425)
         with patch("blueprints.llm.time") as clock:
-            clock.time.return_value = start.timestamp() - 1
-            self.assertEqual(self.add_url(url).status_code, 403)
+            before = int(start.timestamp()) - 60
+            clock.time.return_value = before
+            self.assertIn('name="api_url"', self.client.get("/user/llm").text)
+            self.assertEqual(self.client.post("/user/llm", data={"api_url": url}).status_code, 403)
+            page = self.add_url(url)
+            self.assertEqual(page.status_code, 200)
+            address = re.search(r'id="deepseek" readonly value="([^"]+)"', page.text)[1]
+            self.assertIn(f"/17.{before}.{int(end.timestamp())}-", address)
             clock.time.return_value = start.timestamp()
+            self.assertIn(address, self.client.get("/user/llm").text)
             self.assertIn(f"/17.{int(start.timestamp())}.{int(end.timestamp())}-", self.add_url(url).text)
             clock.time.return_value = end.timestamp()
             self.assertEqual(self.add_url(url).status_code, 403)
+            closed = self.client.get("/user/llm").text
+            self.assertNotIn('name="api_url"', closed)
+            self.assertNotIn("/llm/deepseek/", closed)
 
         configure("December 5, 2026 9:05 AM", "December 5, 2026 2:00 PM")
         self.assertEqual(app.config["START_TIME"], start)
@@ -316,6 +325,8 @@ class WebTests(unittest.TestCase):
             self.assertIn(key, response.read().decode())
 
     def test_signed_url_to_admin_replay(self):
+        now = datetime.now()
+        app.config.update(START_TIME=now + timedelta(hours=1), END_TIME=now + timedelta(hours=4))
         url = self.start_gateway()
         body = {"model": "demo", "stream": True,
                 "messages": [{"role": "user", "content": "<script>unsafe()</script> 中文 " + key},
